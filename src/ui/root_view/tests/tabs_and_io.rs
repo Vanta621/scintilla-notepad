@@ -1001,3 +1001,130 @@ fn discard_race_older_inflight_save_cannot_resurrect_discarded_tab_or_window(
     let _ = std::fs::remove_dir_all(&manifest_path);
     let _ = std::fs::remove_dir_all(&cfg_dir);
 }
+
+#[gpui::test]
+fn clean_tab_and_clean_window_close_proceed_on_session_write_failure_and_schedule_retry(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, vcx) = setup_root_view_with_text(cx, "staying".to_owned());
+    let cfg_dir = std::env::temp_dir().join(format!(
+        "scintilla-clean-close-fail-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    let store = vcx.update(|_w, cx| {
+        let shared = root.read(cx).shared.clone();
+        let store = crate::session::SessionStore::new(cfg_dir.clone());
+        let mut s = crate::ui::lock_shared(&shared);
+        s.store = store.clone();
+        s.roots.push(root.downgrade());
+        store
+    });
+
+    // Block manifest.json with a directory so every session write fails.
+    let manifest_path = store.manifest_path();
+    std::fs::create_dir_all(&manifest_path).expect("block manifest path");
+
+    // 1. Add a clean second tab and close it via close_tab_by_id:
+    //    must close anyway, show error banner, and schedule a retry.
+    let clean_tab_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("clean tab");
+            let ver = tab.buffer.version();
+            tab.saved_version = ver;
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.close_tab_by_id(clean_tab_id, window, cx);
+        });
+    });
+    let (tabs_left, has_err, dirty_set, retry_set) = vcx.read_entity(&root, |v, _| {
+        (
+            v.tabs.len(),
+            matches!(v.banner, Some(Banner::Error(ref m)) if m.contains("Could not update session")),
+            v.session_dirty_at.is_some(),
+            v.session_retry_after.is_some(),
+        )
+    });
+    assert_eq!(
+        tabs_left, 1,
+        "clean tab must close even when session write fails"
+    );
+    assert!(has_err, "error banner must be shown");
+    assert!(dirty_set && retry_set, "session retry must be scheduled");
+
+    // 2. Detach a clean second window and close it via on_should_close while
+    //    manifest.json is still blocked: must return true (close anyway) and
+    //    report the error + retry onto the surviving window.
+    let win2_tab_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("win2 tab");
+            let ver = tab.buffer.version();
+            tab.saved_version = ver;
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+    assert!(vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.detach_tab_to_new_window(win2_tab_id, None, cx)
+        })
+    }));
+    vcx.cx.run_until_parked();
+
+    let root_2 = vcx.cx.update(|cx| {
+        let roots = crate::ui::lock_shared(&root.read(cx).shared).roots.clone();
+        roots
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .find(|e| e.entity_id() != root.entity_id())
+            .expect("second window")
+    });
+    let win_2_handle = vcx
+        .cx
+        .read_entity(&root_2, |v, _| v.window_handle)
+        .expect("win 2 handle");
+
+    // Reset surviving window's banner/retry to confirm peer notification populates them.
+    vcx.update(|_w, cx| {
+        root.update(cx, |view, _cx| {
+            view.banner = None;
+            view.session_dirty_at = None;
+            view.session_first_dirty_at = None;
+            view.session_retry_after = None;
+        });
+    });
+
+    let should_close = vcx.cx.update(|cx| {
+        win_2_handle
+            .update(cx, |view, window, cx| view.on_should_close(window, cx))
+            .expect("on_should_close")
+    });
+    assert!(
+        should_close,
+        "clean non-last window must close even when session write fails"
+    );
+    let (peer_err, peer_dirty, peer_retry) = vcx.read_entity(&root, |v, _| {
+        (
+            matches!(v.banner, Some(Banner::Error(ref m)) if m.contains("Could not update session")),
+            v.session_dirty_at.is_some(),
+            v.session_retry_after.is_some(),
+        )
+    });
+    assert!(
+        peer_err,
+        "surviving peer window must display the session error"
+    );
+    assert!(
+        peer_dirty && peer_retry,
+        "surviving peer window must schedule a session retry"
+    );
+
+    let _ = std::fs::remove_dir_all(&manifest_path);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}

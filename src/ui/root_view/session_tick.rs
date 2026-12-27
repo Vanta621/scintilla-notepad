@@ -429,6 +429,27 @@ impl RootView {
         )
     }
 
+    /// Surface a session-save error on another live window and schedule an
+    /// autosave retry there (used when a clean window closes despite a failed
+    /// session write).
+    pub(super) fn report_session_error_to_peer(&self, message: String, cx: &mut Context<Self>) {
+        let self_id = cx.entity_id();
+        let roots = crate::ui::lock_shared(&self.shared).roots.clone();
+        for weak in roots {
+            if let Some(other) = weak.upgrade()
+                && other.entity_id() != self_id
+            {
+                other.update(cx, |v, cx| {
+                    v.banner = Some(super::Banner::Error(message.clone()));
+                    v.session_retry_after = Some(Instant::now() + SNAPSHOT_RETRY_DELAY);
+                    v.mark_session_dirty();
+                    cx.notify();
+                });
+                break;
+            }
+        }
+    }
+
     /// Mark one other live window session-dirty so that closing this
     /// non-last window causes the remaining window to rewrite the manifest
     /// without it.
@@ -982,11 +1003,10 @@ impl RootView {
             }
             CloseAction::CloseWithoutSessionWrite => {
                 if let Err(e) = self.save_session_excluding(true, &[], cx) {
-                    self.banner = Some(super::Banner::Error(format!(
-                        "Could not update session before closing: {e}"
-                    )));
-                    cx.notify();
-                    return false;
+                    // Clean non-last window: nothing is being discarded, so
+                    // close anyway, surface the error on a surviving window,
+                    // and retry the session write from there.
+                    self.report_session_error_to_peer(format!("Could not update session: {e}"), cx);
                 }
                 self.session_dirty_at = None;
                 self.session_first_dirty_at = None;

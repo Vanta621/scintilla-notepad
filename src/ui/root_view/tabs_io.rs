@@ -117,17 +117,14 @@ impl RootView {
         false
     }
 
-    /// Close this window after its last tab was explicitly closed (Windows 11
-    /// Notepad behaviour). Synchronously persists a new session generation
-    /// excluding this window (or clears the session when it is the last window)
-    /// so an older in-flight autosave cannot resurrect the closed window.
+    /// Close this window after its last clean/saved tab was explicitly closed
+    /// (Windows 11 Notepad behaviour). Synchronously persists a new session
+    /// generation excluding this window (or clears the session when it is the
+    /// last window); on write failure, closes anyway since nothing unsaved is
+    /// being discarded and hands the error + retry to a surviving window.
     fn close_window_after_last_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if let Err(e) = self.save_session_excluding(true, &[], cx) {
-            self.banner = Some(Banner::Error(format!(
-                "Could not update session before closing: {e}"
-            )));
-            cx.notify();
-            return;
+            self.report_session_error_to_peer(format!("Could not update session: {e}"), cx);
         }
         if !self.settings().remember_session && cx.windows().len() <= 1 {
             let store = crate::ui::lock_shared(&self.shared).store.clone();
@@ -160,14 +157,11 @@ impl RootView {
             return;
         }
         let empties_window = self.tabs.len() <= 1;
-        if let Err(e) = self.save_session_excluding(empties_window, &[id], cx) {
-            self.banner = Some(Banner::Error(format!(
-                "Could not update session before closing: {e}"
-            )));
-            cx.notify();
-            return;
-        }
+        let save_err = self.save_session_excluding(empties_window, &[id], cx).err();
         if self.force_close_tab(id) {
+            if let Some(e) = save_err {
+                self.report_session_error_to_peer(format!("Could not update session: {e}"), cx);
+            }
             if !self.settings().remember_session && cx.windows().len() <= 1 {
                 let store = crate::ui::lock_shared(&self.shared).store.clone();
                 let _ = store.clear_session();
@@ -176,6 +170,14 @@ impl RootView {
             self.session_first_dirty_at = None;
             self.force_close = true;
             window.remove_window();
+        } else if let Some(e) = save_err {
+            // Clean tab closed despite failed session write: show the error
+            // and retry autosave on the remaining tabs.
+            self.banner = Some(Banner::Error(format!("Could not update session: {e}")));
+            self.session_retry_after =
+                Some(std::time::Instant::now() + super::session_tick::SNAPSHOT_RETRY_DELAY);
+            self.mark_session_dirty();
+            cx.notify();
         } else {
             self.session_dirty_at = None;
             self.session_first_dirty_at = None;

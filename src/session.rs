@@ -562,6 +562,10 @@ pub struct SessionStore {
     /// Serialises session writes and remembers the text each slot file
     /// holds, so an unchanged document is not written again.
     written_slots: Arc<Mutex<HashMap<String, Rope>>>,
+    /// Uncopied protected slot names that failed to flush to
+    /// `protected-slots.json`. Kept in memory so no save can prune or orphan
+    /// them until `protected-slots.json` lands durably on disk.
+    pending_protected: Arc<Mutex<std::collections::BTreeSet<String>>>,
     next_save_generation: Arc<AtomicU64>,
     last_save_generation: Arc<AtomicU64>,
     recent_lock: Arc<Mutex<()>>,
@@ -613,6 +617,7 @@ impl SessionStore {
         Self {
             config_dir,
             written_slots: Arc::new(Mutex::new(HashMap::new())),
+            pending_protected: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             next_save_generation: Arc::new(AtomicU64::new(0)),
             last_save_generation: Arc::new(AtomicU64::new(0)),
             recent_lock: Arc::new(Mutex::new(())),
@@ -755,7 +760,29 @@ impl SessionStore {
 
         // Record every slot file referenced by the current on-disk manifest and
         // any uncopied protected slots so we never overwrite or prune them.
-        let protected = self.load_protected_slots();
+        // If `pending_protected` failed to flush to `protected-slots.json`,
+        // refuse to overwrite `manifest.json` (which is the only durable pointer
+        // keeping those uncopied slots alive across a crash) and skip pruning.
+        // If `protected-slots.json` already exists on disk but cannot be read,
+        // still persist the new manifest/slots, skip ALL pruning for this save,
+        // and surface the read error to the caller.
+        let has_pending_protected = !lock_recovering(&self.pending_protected).is_empty();
+        let (protected, protected_err) = match self.flush_pending_protected() {
+            Ok(set) => (set, None),
+            Err(err) if has_pending_protected => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("could not write protected-slots.json (skipped cleanup): {err}"),
+                ));
+            }
+            Err(err) => (
+                std::collections::BTreeSet::new(),
+                Some(io::Error::new(
+                    err.kind(),
+                    format!("could not read protected-slots.json (skipped cleanup): {err}"),
+                )),
+            ),
+        };
         let live_old_files: HashSet<String> = fs::read_to_string(self.manifest_path())
             .ok()
             .and_then(|t| serde_json::from_str::<SessionManifest>(&t).ok())
@@ -827,22 +854,25 @@ impl SessionStore {
 
         // Manifest landed atomically: now prune previously referenced or old
         // CoW slot files that are no longer referenced, NEVER touching files
-        // listed in `protected-slots.json` until they are copied or restored.
-        let dir = self.session_dir();
-        for old_file in &live_old_files {
-            if !current.contains_key(old_file) && !protected.contains(old_file) {
-                let _ = fs::remove_file(dir.join(old_file));
+        // listed in `protected-slots.json` — and skipping ALL pruning if
+        // `protected-slots.json` could not be read.
+        if protected_err.is_none() {
+            let dir = self.session_dir();
+            for old_file in &live_old_files {
+                if !current.contains_key(old_file) && !protected.contains(old_file) {
+                    let _ = fs::remove_file(dir.join(old_file));
+                }
             }
-        }
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("slot-")
-                    && name.ends_with(".txt")
-                    && !current.contains_key(&name)
-                    && !protected.contains(&name)
-                {
-                    let _ = fs::remove_file(entry.path());
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("slot-")
+                        && name.ends_with(".txt")
+                        && !current.contains_key(&name)
+                        && !protected.contains(&name)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
         }
@@ -850,6 +880,9 @@ impl SessionStore {
         *written = current;
         self.last_save_generation
             .store(generation, Ordering::SeqCst);
+        if let Some(err) = protected_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -881,43 +914,72 @@ impl SessionStore {
         self.session_dir().join("protected-slots.json")
     }
 
-    fn load_protected_slots(&self) -> std::collections::BTreeSet<String> {
-        let Ok(text) = fs::read_to_string(self.protected_slots_path()) else {
-            return std::collections::BTreeSet::new();
-        };
-        serde_json::from_str(&text).unwrap_or_default()
+    fn load_protected_slots(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        match fs::read_to_string(self.protected_slots_path()) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(std::collections::BTreeSet::new()),
+            Err(e) => Err(e),
+        }
     }
 
-    fn save_protected_slots(&self, slots: &std::collections::BTreeSet<String>) {
+    fn save_protected_slots(&self, slots: &std::collections::BTreeSet<String>) -> io::Result<()> {
         let path = self.protected_slots_path();
         if slots.is_empty() {
-            let _ = fs::remove_file(path);
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
         } else {
-            let _ = write_json_atomic(&path, slots);
+            write_json_atomic(&path, slots)
         }
     }
 
-    fn record_protected_slots(&self, names: &[String]) {
-        if names.is_empty() {
-            return;
+    /// Load `protected-slots.json` and flush any in-memory pending entries
+    /// whose previous write failed. Fails without clearing `pending_protected`
+    /// if reading or writing `protected-slots.json` fails.
+    fn flush_pending_protected(&self) -> io::Result<std::collections::BTreeSet<String>> {
+        let mut on_disk = self.load_protected_slots()?;
+        let pending_snapshot: Vec<String> = lock_recovering(&self.pending_protected)
+            .iter()
+            .cloned()
+            .collect();
+        if pending_snapshot.is_empty() {
+            return Ok(on_disk);
         }
-        let mut protected = self.load_protected_slots();
-        let mut changed = false;
-        for name in names {
-            if protected.insert(name.clone()) {
-                changed = true;
+        for name in &pending_snapshot {
+            on_disk.insert(name.clone());
+        }
+        self.save_protected_slots(&on_disk)?;
+        lock_recovering(&self.pending_protected).clear();
+        Ok(on_disk)
+    }
+
+    fn record_protected_slots(&self, names: &[String]) -> io::Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut pending = lock_recovering(&self.pending_protected);
+            for name in names {
+                pending.insert(name.clone());
             }
         }
-        if changed {
-            self.save_protected_slots(&protected);
-        }
+        self.flush_pending_protected().map(drop)
     }
 
-    fn unprotect_slots(&self, names: &[String]) {
+    fn unprotect_slots(&self, names: &[String]) -> io::Result<()> {
         if names.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut protected = self.load_protected_slots();
+        {
+            let mut pending = lock_recovering(&self.pending_protected);
+            for name in names {
+                pending.remove(name);
+            }
+        }
+        let mut protected = self.load_protected_slots()?;
         let mut changed = false;
         for name in names {
             if protected.remove(name) {
@@ -925,22 +987,28 @@ impl SessionStore {
             }
         }
         if changed {
-            self.save_protected_slots(&protected);
+            self.save_protected_slots(&protected)?;
         }
+        Ok(())
     }
 
     /// Retry backing up any previously uncopied protected slots once their
     /// lock clears; remove a filename from `protected-slots.json` only after
     /// `fs::copy` succeeds (or the file is no longer on disk).
-    fn try_backup_protected_slots(&self) {
-        let protected = self.load_protected_slots();
+    fn try_backup_protected_slots(&self) -> Option<String> {
+        let protected = match self.flush_pending_protected() {
+            Ok(set) => set,
+            Err(e) => {
+                return Some(format!(
+                    "Could not read protected session list ({e}); old snapshots were kept."
+                ));
+            }
+        };
         if protected.is_empty() {
-            return;
+            return None;
         }
         let dir = self.session_dir();
-        let Some(backup_dir) = self.create_unique_backup_dir("recovered") else {
-            return;
-        };
+        let backup_dir = self.create_unique_backup_dir("recovered")?;
         let mut remaining = std::collections::BTreeSet::new();
         let mut copied_any = false;
         for name in protected {
@@ -958,7 +1026,16 @@ impl SessionStore {
         if !copied_any {
             let _ = fs::remove_dir(&backup_dir);
         }
-        self.save_protected_slots(&remaining);
+        if let Err(e) = self.save_protected_slots(&remaining) {
+            let mut pending = lock_recovering(&self.pending_protected);
+            for name in remaining {
+                pending.insert(name);
+            }
+            return Some(format!(
+                "Could not update protected session list ({e}); cleanup paused."
+            ));
+        }
+        None
     }
 
     fn create_unique_backup_dir(&self, prefix: &str) -> Option<PathBuf> {
@@ -998,6 +1075,7 @@ impl SessionStore {
             return BackupOutcome {
                 dir: None,
                 uncopied: Vec::new(),
+                list_error: None,
             };
         }
         let mut targets: BTreeSet<String> = BTreeSet::new();
@@ -1021,10 +1099,14 @@ impl SessionStore {
 
         let Some(backup_dir) = self.create_unique_backup_dir(prefix) else {
             let uncopied: Vec<String> = targets.into_iter().collect();
-            self.record_protected_slots(&uncopied);
+            let list_error = self
+                .record_protected_slots(&uncopied)
+                .err()
+                .map(|e| e.to_string());
             return BackupOutcome {
                 dir: None,
                 uncopied,
+                list_error,
             };
         };
 
@@ -1038,27 +1120,39 @@ impl SessionStore {
                 Err(_) => uncopied.push(name),
             }
         }
-        if !copied.is_empty() {
-            self.unprotect_slots(&copied);
+        let mut list_error = None;
+        if !copied.is_empty()
+            && let Err(e) = self.unprotect_slots(&copied)
+        {
+            list_error = Some(e.to_string());
         }
-        if !uncopied.is_empty() {
-            self.record_protected_slots(&uncopied);
+        if !uncopied.is_empty()
+            && let Err(e) = self.record_protected_slots(&uncopied)
+        {
+            list_error = Some(e.to_string());
         }
         if copied.is_empty() {
             let _ = fs::remove_dir(&backup_dir);
             return BackupOutcome {
                 dir: None,
                 uncopied,
+                list_error,
             };
         }
         BackupOutcome {
             dir: Some(backup_dir),
             uncopied,
+            list_error,
         }
     }
 
     fn format_backup_suffix(&self, outcome: &BackupOutcome) -> String {
-        if outcome.uncopied.is_empty()
+        if let Some(err) = &outcome.list_error {
+            format!(
+                " Could not update protected-slots.json ({err}); cleanup paused and originals were kept in {}.",
+                self.session_dir().display()
+            )
+        } else if outcome.uncopied.is_empty()
             && let Some(dir) = &outcome.dir
         {
             format!(" Backed up to {}.", dir.display())
@@ -1088,7 +1182,9 @@ impl SessionStore {
         }) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.try_backup_protected_slots();
+                if let Some(warning) = self.try_backup_protected_slots() {
+                    return SessionLoadResult::Failed { warning };
+                }
                 return SessionLoadResult::Empty;
             }
             Err(e) => {
@@ -1136,8 +1232,13 @@ impl SessionStore {
                 buffers.push(content);
             }
         }
-        if !restored_slot_names.is_empty() {
-            self.unprotect_slots(&restored_slot_names);
+        let mut list_warning = None;
+        if !restored_slot_names.is_empty()
+            && let Err(e) = self.unprotect_slots(&restored_slot_names)
+        {
+            list_warning = Some(format!(
+                "Could not update protected session list ({e}); cleanup paused."
+            ));
         }
         let warning = if !failed_slot_names.is_empty() {
             let backup = self.backup_session_dir("partial", &failed_slot_names);
@@ -1149,8 +1250,7 @@ impl SessionStore {
             };
             Some(format!("Could not restore {noun}.{suffix}"))
         } else {
-            self.try_backup_protected_slots();
-            None
+            self.try_backup_protected_slots().or(list_warning)
         };
         SessionLoadResult::Loaded {
             manifest,
@@ -1187,7 +1287,23 @@ impl SessionStore {
         self.last_save_generation
             .store(generation, Ordering::SeqCst);
         written.clear();
-        let protected = self.load_protected_slots();
+        let has_pending_protected = !lock_recovering(&self.pending_protected).is_empty();
+        let (protected, protected_err) = match self.flush_pending_protected() {
+            Ok(set) => (set, None),
+            Err(err) if has_pending_protected => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("could not write protected-slots.json (skipped cleanup): {err}"),
+                ));
+            }
+            Err(err) => (
+                std::collections::BTreeSet::new(),
+                Some(io::Error::new(
+                    err.kind(),
+                    format!("could not read protected-slots.json (skipped cleanup): {err}"),
+                )),
+            ),
+        };
         // Delete manifest.json first so a crash partway through cannot leave
         // a manifest pointing at deleted slot files.
         let manifest_path = self.manifest_path();
@@ -1195,6 +1311,9 @@ impl SessionStore {
             && let Err(err) = fs::remove_file(&manifest_path)
             && err.kind() != io::ErrorKind::NotFound
         {
+            return Err(err);
+        }
+        if let Some(err) = protected_err {
             return Err(err);
         }
         let dir = self.session_dir();
@@ -1218,6 +1337,7 @@ impl SessionStore {
 struct BackupOutcome {
     dir: Option<PathBuf>,
     uncopied: Vec<String>,
+    list_error: Option<String>,
 }
 
 /// A single fresh untitled window manifest (session-restore OFF path).
@@ -1933,7 +2053,10 @@ mod tests {
             _ => panic!("expected Loaded with warning"),
         }
         assert!(
-            store.load_protected_slots().contains(&slot_name),
+            store
+                .load_protected_slots()
+                .expect("read protected-slots.json")
+                .contains(&slot_name),
             "uncopied slot must be persisted in protected-slots.json"
         );
 
@@ -1959,7 +2082,10 @@ mod tests {
         // recovered-* and clears protected-slots.json.
         let _ = restarted.load_session_checked();
         assert!(
-            restarted.load_protected_slots().is_empty(),
+            restarted
+                .load_protected_slots()
+                .expect("read cleared protected-slots.json")
+                .is_empty(),
             "protected list clears once the slot has been copied to recovery backup"
         );
         let recovered = fs::read_dir(restarted.session_dir())
@@ -1971,6 +2097,125 @@ mod tests {
         assert_eq!(
             fs::read_to_string(recovered.join(&slot_name)).expect("read recovered copy"),
             "precious unsaved note"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_protected_slots_skips_pruning_and_returns_error() {
+        let dir = temp_config("unreadable-protected-list");
+        let store = SessionStore::new(dir.clone());
+        store
+            .save_session(&fresh_manifest(), &[Rope::from_str("keep old slot")])
+            .expect("seed session");
+        let old_manifest: SessionManifest = serde_json::from_str(
+            &fs::read_to_string(store.manifest_path()).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let old_slot = old_manifest.windows[0].tabs[0]
+            .snapshot_file
+            .clone()
+            .expect("old slot");
+        let old_slot_path = store.session_dir().join(&old_slot);
+
+        // Corrupt protected-slots.json (non-NotFound read/parse error).
+        fs::write(store.protected_slots_path(), "{not valid json").expect("seed corrupt list");
+
+        // Save a new session: must return an error AND skip pruning old_slot.
+        let err = store
+            .save_session(&fresh_manifest(), &[Rope::from_str("newer text")])
+            .expect_err("unreadable protected-slots.json must surface error");
+        assert!(
+            err.to_string().contains("protected-slots.json"),
+            "error must mention protected-slots.json: {err}"
+        );
+        assert!(
+            old_slot_path.exists(),
+            "old slot must NOT be pruned when protected-slots.json is unreadable"
+        );
+        assert_eq!(
+            fs::read_to_string(&old_slot_path).expect("old slot intact"),
+            "keep old slot"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_protected_slots_write_skips_pruning_and_surfaces_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_config("failed-protected-list-write");
+        let store = SessionStore::new(dir.clone());
+        store
+            .save_session(&fresh_manifest(), &[Rope::from_str("never lose this")])
+            .expect("seed session");
+        let saved_manifest: SessionManifest = serde_json::from_str(
+            &fs::read_to_string(store.manifest_path()).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let slot_name = saved_manifest.windows[0].tabs[0]
+            .snapshot_file
+            .clone()
+            .expect("slot name");
+        let slot_path = store.session_dir().join(&slot_name);
+
+        // Block protected-slots.json with a directory so writing the list fails,
+        // AND hold an exclusive lock on the slot so load + copy both fail.
+        fs::create_dir_all(store.protected_slots_path()).expect("block protected-slots.json");
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&slot_path)
+            .expect("lock slot exclusively");
+
+        match store.load_session_checked() {
+            SessionLoadResult::Loaded { warning, .. } => {
+                let w = warning.expect("must warn");
+                assert!(
+                    !w.to_ascii_lowercase().contains("backed up"),
+                    "must not claim Backed up when list write failed: {w}"
+                );
+                assert!(
+                    w.contains("protected-slots.json"),
+                    "warning must report protected-slots.json write failure: {w}"
+                );
+            }
+            _ => panic!("expected Loaded with warning"),
+        }
+
+        // Release slot lock while protected-slots.json is still blocked:
+        // save_session must fail, skip pruning, and keep slot_path intact.
+        drop(lock_handle);
+        let err = store
+            .save_session(&fresh_manifest(), &[Rope::from_str("replacement")])
+            .expect_err("save must report protected-slots.json write failure");
+        assert!(
+            err.to_string().contains("protected-slots.json"),
+            "error must report protected-slots.json: {err}"
+        );
+        assert!(
+            slot_path.exists(),
+            "slot must NOT be pruned when protected-slots.json write failed"
+        );
+
+        // Once protected-slots.json is unblocked, save_session flushes the pending
+        // protection list and STILL preserves slot_path.
+        fs::remove_dir(store.protected_slots_path()).expect("unblock protected-slots.json");
+        store
+            .save_session(&fresh_manifest(), &[Rope::from_str("replacement")])
+            .expect("save succeeds once protected-slots.json is writable");
+        assert!(
+            slot_path.exists(),
+            "slot must remain protected after pending list flushes"
+        );
+        assert!(
+            store
+                .load_protected_slots()
+                .expect("read flushed list")
+                .contains(&slot_name),
+            "flushed protected-slots.json must contain the preserved slot"
         );
         let _ = fs::remove_dir_all(&dir);
     }

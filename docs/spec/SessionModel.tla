@@ -44,6 +44,9 @@ VARIABLES
     dirty,          \* BOOLEAN
     nextGen,        \* 0..MaxGen
     lastGen,        \* 0..MaxGen
+    \* Uncopied protected slot IDs whose write to protected-slots.json failed
+    \* in this process; kept in memory until flushed to diskProtected.
+    pendingProtected, \* SUBSET SlotIds
     \* In-flight background save job (can race with DiscardTab, CloseNonLastWindow,
     \* ClearSession, EditTab, and Crash)
     jobPhase,       \* "none" | "claimed" | "slots_written"
@@ -63,7 +66,7 @@ VARIABLES
     everOnDisk,     \* SUBSET (Tabs \X (1..MaxVer)) (committed manifest versions)
     writesHealthy   \* BOOLEAN (for liveness: eventually stays TRUE with no crashes)
 
-vars == <<running, memTabs, dirty, nextGen, lastGen,
+vars == <<running, memTabs, dirty, nextGen, lastGen, pendingProtected,
           jobPhase, jobGen, jobSnap, jobSlots,
           diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
           discarded, everOnDisk, writesHealthy>>
@@ -81,7 +84,10 @@ ManifestSlots ==
 
 \* Free slot IDs available for a new CoW write (neither live nor protected)
 FreeSlots ==
-    { s \in SlotIds : s \notin ManifestSlots /\ s \notin diskProtected }
+    { s \in SlotIds :
+        s \notin ManifestSlots
+        /\ s \notin diskProtected
+        /\ s \notin pendingProtected }
 
 \* Set of (tab, ver) pairs currently present on disk (either in diskSlots or diskBackup)
 DurablePairs ==
@@ -95,6 +101,7 @@ Init ==
     /\ dirty = TRUE
     /\ nextGen = 0
     /\ lastGen = 0
+    /\ pendingProtected = {}
     /\ jobPhase = "none"
     /\ jobGen = 0
     /\ jobSnap = ZeroTabs
@@ -119,13 +126,15 @@ EditTab(t) ==
     /\ memTabs[t] < MaxVer
     /\ memTabs' = [memTabs EXCEPT ![t] = @ + 1]
     /\ dirty' = TRUE
-    /\ UNCHANGED <<running, nextGen, lastGen, jobPhase, jobGen, jobSnap, jobSlots,
+    /\ UNCHANGED <<running, nextGen, lastGen, pendingProtected,
+                   jobPhase, jobGen, jobSnap, jobSlots,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk, writesHealthy>>
 
 \* Synchronous discard helper used by both single-tab "Don't save" (DiscardTab)
 \* and closing a non-last window (CloseNonLastWindow):
-\*   1. Claims a new generation > any in-flight autosave and holds written_slots.
+\*   1. Flushes any pendingProtected entries to diskProtected first (fails if
+\*      protected-slots.json cannot be written, keeping the tab/window open).
 \*   2. Writes fresh slots for all remaining tabs (excluding `t`) and commits
 \*      manifest.json atomically, pruning unreferenced non-protected slots.
 \*   3. Advances lastGen so any older in-flight autosave is skipped.
@@ -140,13 +149,13 @@ SyncDiscardOk(t) ==
            needB == remaining["B"] > 0
            neededCount == (IF needA THEN 1 ELSE 0) + (IF needB THEN 1 ELSE 0)
            g == nextGen + 1
+           mergedProtected == diskProtected \cup pendingProtected
        IN
        /\ Cardinality(FreeSlots) >= neededCount
        /\ LET sA == IF needA THEN Min(FreeSlots) ELSE 0
               rem == IF needA THEN FreeSlots \ {sA} ELSE FreeSlots
               sB == IF needB THEN Min(rem) ELSE 0
               newManifest == [u \in Tabs |-> IF u = "A" THEN sA ELSE sB]
-              keptSlots == { newManifest[u] : u \in { x \in Tabs : newManifest[x] # 0 } }
               newPairs == { <<u, remaining[u]>> : u \in { x \in Tabs : remaining[x] > 0 } }
           IN
           /\ memTabs' = remaining
@@ -154,18 +163,21 @@ SyncDiscardOk(t) ==
           /\ dirty' = FALSE
           /\ nextGen' = IF jobPhase = "none" THEN 0 ELSE g
           /\ lastGen' = IF jobPhase = "none" THEN 0 ELSE g
+          /\ diskProtected' = mergedProtected
+          /\ pendingProtected' = {}
           /\ hasManifest' = TRUE
           /\ diskManifest' = newManifest
           /\ diskSlots' = [s \in SlotIds |->
                                IF needA /\ s = sA THEN [tab |-> "A", ver |-> remaining["A"]]
                                ELSE IF needB /\ s = sB THEN [tab |-> "B", ver |-> remaining["B"]]
-                               ELSE IF s \in diskProtected THEN diskSlots[s]
+                               ELSE IF s \in mergedProtected THEN diskSlots[s]
                                ELSE EmptySlot]
           /\ everOnDisk' = everOnDisk \cup newPairs
           /\ UNCHANGED <<running, jobPhase, jobGen, jobSnap, jobSlots,
-                         diskProtected, diskBackup, writesHealthy>>
+                         diskBackup, writesHealthy>>
 
-\* Write failure on single-tab "Don't save" or non-last window close:
+\* Write failure on single-tab "Don't save" or non-last window close (including
+\* failure to flush pendingProtected to protected-slots.json):
 \* tab/window stays open (memTabs and discarded unchanged), error banner shown.
 SyncDiscardFail(t) ==
     /\ running
@@ -183,7 +195,7 @@ CloseNonLastWindowOk(t)   == SyncDiscardOk(t)
 CloseNonLastWindowFail(t) == SyncDiscardFail(t)
 
 \* User closes the last remaining tab/window -> calls clear_session():
-\*   1. Holds written_slots lock
+\*   1. Holds written_slots lock and flushes pendingProtected to diskProtected
 \*   2. Advances generation inside lock (blocking older in-flight saves)
 \*   3. Deletes manifest.json FIRST, then un-protected slot files
 ClearSessionOk ==
@@ -193,19 +205,22 @@ ClearSessionOk ==
     /\ nextGen < MaxGen
     /\ LET g == nextGen + 1
            closingTabs == { t \in Tabs : memTabs[t] > 0 }
+           mergedProtected == diskProtected \cup pendingProtected
        IN
        /\ nextGen' = IF jobPhase = "none" THEN 0 ELSE g
        /\ lastGen' = IF jobPhase = "none" THEN 0 ELSE g
        /\ memTabs' = ZeroTabs
        /\ discarded' = discarded \cup closingTabs
        /\ dirty' = FALSE
+       /\ diskProtected' = mergedProtected
+       /\ pendingProtected' = {}
        /\ hasManifest' = FALSE
        /\ diskManifest' = ZeroSlots
-       \* Prune all slots EXCEPT those in diskProtected
+       \* Prune all slots EXCEPT those in mergedProtected
        /\ diskSlots' = [s \in SlotIds |->
-                            IF s \in diskProtected THEN diskSlots[s] ELSE EmptySlot]
+                            IF s \in mergedProtected THEN diskSlots[s] ELSE EmptySlot]
        /\ UNCHANGED <<running, jobPhase, jobGen, jobSnap, jobSlots,
-                      diskProtected, diskBackup, everOnDisk, writesHealthy>>
+                      diskBackup, everOnDisk, writesHealthy>>
 
 \* Write/delete failure during clear_session keeps the last tab/window open
 ClearSessionFail ==
@@ -233,7 +248,7 @@ AutosaveClaim ==
        /\ jobSnap' = memTabs
        /\ jobSlots' = ZeroSlots
        /\ dirty' = FALSE   \* Cleared on dispatch; re-set on failure
-       /\ UNCHANGED <<running, lastGen, memTabs,
+       /\ UNCHANGED <<running, lastGen, pendingProtected, memTabs,
                       diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                       discarded, everOnDisk, writesHealthy>>
 
@@ -258,9 +273,9 @@ AutosaveWriteSlotsOk ==
                               ELSE IF needB /\ s = sB THEN [tab |-> "B", ver |-> jobSnap["B"]]
                               ELSE diskSlots[s]]
           /\ jobPhase' = "slots_written"
-          /\ UNCHANGED <<running, memTabs, dirty, nextGen, lastGen, jobGen, jobSnap,
-                         hasManifest, diskManifest, diskProtected, diskBackup,
-                         discarded, everOnDisk, writesHealthy>>
+          /\ UNCHANGED <<running, memTabs, dirty, nextGen, lastGen, pendingProtected,
+                         jobGen, jobSnap, hasManifest, diskManifest, diskProtected,
+                         diskBackup, discarded, everOnDisk, writesHealthy>>
 
 \* Step 2b: WriteSlots fails (I/O error) — only when ~writesHealthy.
 \* Marks dirty = TRUE so retry fires.
@@ -274,7 +289,7 @@ AutosaveWriteSlotsFail ==
     /\ lastGen' = 0
     /\ jobSlots' = ZeroSlots
     /\ dirty' = TRUE
-    /\ UNCHANGED <<running, memTabs, jobSnap,
+    /\ UNCHANGED <<running, memTabs, pendingProtected, jobSnap,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk, writesHealthy>>
 
@@ -289,7 +304,7 @@ AutosaveWriteSlotsStale ==
     /\ nextGen' = 0
     /\ lastGen' = 0
     /\ jobSlots' = ZeroSlots
-    /\ UNCHANGED <<running, memTabs, dirty, jobSnap,
+    /\ UNCHANGED <<running, memTabs, dirty, pendingProtected, jobSnap,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk, writesHealthy>>
 
@@ -303,22 +318,26 @@ AutosaveCommitStale ==
     /\ nextGen' = 0
     /\ lastGen' = 0
     /\ jobSlots' = ZeroSlots
-    /\ UNCHANGED <<running, memTabs, dirty, jobSnap,
+    /\ UNCHANGED <<running, memTabs, dirty, pendingProtected, jobSnap,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk, writesHealthy>>
 
+\* Step 3b: Commit succeeds (flushing pendingProtected to diskProtected first).
 AutosaveCommitOk ==
     /\ running
     /\ jobPhase = "slots_written"
     /\ jobGen >= lastGen
     /\ LET keptSlots == { jobSlots[t] : t \in { u \in Tabs : jobSlots[u] # 0 } }
            newPairs  == { <<t, jobSnap[t]>> : t \in { u \in Tabs : jobSnap[u] > 0 } }
+           mergedProtected == diskProtected \cup pendingProtected
        IN
+       /\ diskProtected' = mergedProtected
+       /\ pendingProtected' = {}
        /\ hasManifest' = TRUE
        /\ diskManifest' = jobSlots
-       \* Prune all unreferenced slots EXCEPT diskProtected
+       \* Prune all unreferenced slots EXCEPT mergedProtected
        /\ diskSlots' = [s \in SlotIds |->
-                            IF s \in keptSlots \/ s \in diskProtected
+                            IF s \in keptSlots \/ s \in mergedProtected
                             THEN diskSlots[s]
                             ELSE EmptySlot]
        /\ nextGen' = 0
@@ -328,9 +347,35 @@ AutosaveCommitOk ==
        /\ jobSlots' = ZeroSlots
        /\ everOnDisk' = everOnDisk \cup newPairs
        /\ UNCHANGED <<running, memTabs, dirty, jobSnap,
-                      diskProtected, diskBackup, discarded, writesHealthy>>
+                      diskBackup, discarded, writesHealthy>>
 
-\* Step 3b: Manifest write fails — cleans up newly written slots, sets dirty = TRUE
+\* Step 3c: protected-slots.json exists on disk (pendingProtected = {}) but is
+\* unreadable during commit (~writesHealthy): new manifest lands, ALL pruning
+\* is skipped, and dirty is re-set so the UI surfaces the error and retries.
+AutosaveCommitSkipPrune ==
+    /\ running
+    /\ ~writesHealthy
+    /\ jobPhase = "slots_written"
+    /\ jobGen >= lastGen
+    /\ pendingProtected = {}
+    /\ diskProtected # {}
+    /\ LET newPairs == { <<t, jobSnap[t]>> : t \in { u \in Tabs : jobSnap[u] > 0 } }
+       IN
+       /\ hasManifest' = TRUE
+       /\ diskManifest' = jobSlots
+       \* Skip ALL pruning: diskSlots unchanged
+       /\ nextGen' = 0
+       /\ lastGen' = 0
+       /\ jobGen' = 0
+       /\ jobPhase' = "none"
+       /\ jobSlots' = ZeroSlots
+       /\ dirty' = TRUE
+       /\ everOnDisk' = everOnDisk \cup newPairs
+       /\ UNCHANGED <<running, memTabs, pendingProtected, jobSnap,
+                      diskSlots, diskProtected, diskBackup, discarded, writesHealthy>>
+
+\* Step 3d: Manifest write fails OR flushing pendingProtected fails — cleans up
+\* newly written orphan slots, skips pruning, leaves manifest untouched, sets dirty = TRUE.
 AutosaveCommitFail ==
     /\ running
     /\ ~writesHealthy
@@ -339,7 +384,8 @@ AutosaveCommitFail ==
     /\ LET orphanSlots == { jobSlots[t] : t \in { u \in Tabs : jobSlots[u] # 0 } }
        IN
        /\ diskSlots' = [s \in SlotIds |->
-                            IF s \in orphanSlots /\ s \notin ManifestSlots /\ s \notin diskProtected
+                            IF s \in orphanSlots /\ s \notin ManifestSlots
+                               /\ s \notin diskProtected /\ s \notin pendingProtected
                             THEN EmptySlot
                             ELSE diskSlots[s]]
        /\ nextGen' = 0
@@ -348,7 +394,7 @@ AutosaveCommitFail ==
        /\ jobPhase' = "none"
        /\ jobSlots' = ZeroSlots
        /\ dirty' = TRUE
-       /\ UNCHANGED <<running, memTabs, jobSnap,
+       /\ UNCHANGED <<running, memTabs, pendingProtected, jobSnap,
                       hasManifest, diskManifest, diskProtected, diskBackup,
                       discarded, everOnDisk, writesHealthy>>
 
@@ -364,6 +410,7 @@ Crash ==
     /\ dirty' = FALSE
     /\ nextGen' = 0
     /\ lastGen' = 0
+    /\ pendingProtected' = {}
     /\ jobPhase' = "none"
     /\ jobGen' = 0
     /\ jobSnap' = ZeroTabs
@@ -378,13 +425,19 @@ RestoreEmpty ==
     /\ running' = TRUE
     /\ memTabs' = ZeroTabs
     /\ dirty' = FALSE
+    /\ pendingProtected' = {}
     /\ UNCHANGED <<nextGen, lastGen, jobPhase, jobGen, jobSnap, jobSlots,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk, writesHealthy>>
 
 \* Restore when manifest exists and reads cleanly; a subset `failedTabs` of
 \* referenced slots may fail to read; if non-empty, backup_session_dir runs
-\* and a subset `failedCopies` of slots may fail to copy -> persisted in diskProtected.
+\* where:
+\*   - any subset `failedCopies` of slots may fail to copy; and
+\*   - writing protected-slots.json may succeed (updating diskProtected) OR
+\*     fail when ~writesHealthy (leaving diskProtected unchanged and storing
+\*     failedCopies in volatile pendingProtected so no save overwrites manifest
+\*     or prunes until protected-slots.json is written).
 RestoreFromManifest ==
     /\ ~running
     /\ hasManifest
@@ -399,17 +452,19 @@ RestoreFromManifest ==
               allExistingSlots == { s \in SlotIds : diskSlots[s].tab # "NONE" }
           IN
           IF failedTabs = {}
-          THEN \* Clean restore: unprotect restored slots
+          THEN \* Clean restore: unprotect restored slots (or leave protected if list write fails)
                LET restoredSlotIds == { diskManifest[t] : t \in okTabs }
                IN
                /\ running' = TRUE
                /\ memTabs' = restoredMem
                /\ dirty' = FALSE
-               /\ diskProtected' = diskProtected \ restoredSlotIds
+               /\ pendingProtected' = {}
+               /\ \/ diskProtected' = diskProtected \ restoredSlotIds
+                  \/ (~writesHealthy /\ UNCHANGED diskProtected)
                /\ UNCHANGED <<nextGen, lastGen, jobPhase, jobGen, jobSnap, jobSlots,
                               diskSlots, hasManifest, diskManifest, diskBackup,
                               discarded, everOnDisk, writesHealthy>>
-          ELSE \* Partial failure -> backup_session_dir where any subset of copies can fail
+          ELSE \* Partial failure -> backup_session_dir with arbitrary copy + list-write failures
                \E failedCopies \in SUBSET allExistingSlots :
                   LET copiedSlots == allExistingSlots \ failedCopies
                       newBackups  == { <<diskSlots[s].tab, diskSlots[s].ver>> :
@@ -420,14 +475,21 @@ RestoreFromManifest ==
                   /\ memTabs' = restoredMem
                   /\ dirty' = FALSE
                   /\ diskBackup' = diskBackup \cup newBackups
-                  /\ diskProtected' = (diskProtected \ (copiedSlots \cup restoredSlotIds))
-                                      \cup failedCopies
+                  /\ \/ \* protected-slots.json write succeeds
+                        /\ diskProtected' = (diskProtected \ (copiedSlots \cup restoredSlotIds))
+                                            \cup failedCopies
+                        /\ pendingProtected' = {}
+                     \/ \* protected-slots.json write fails (~writesHealthy): keep in pendingProtected
+                        /\ ~writesHealthy
+                        /\ UNCHANGED diskProtected
+                        /\ pendingProtected' = failedCopies
                   /\ UNCHANGED <<nextGen, lastGen, jobPhase, jobGen, jobSnap, jobSlots,
                                  diskSlots, hasManifest, diskManifest,
                                  discarded, everOnDisk, writesHealthy>>
 
 \* Restore when manifest.json itself fails to read/parse -> backup_session_dir
-\* runs; any subset of existing slots may fail to copy -> persisted in diskProtected.
+\* runs; any subset of existing slots may fail to copy, AND writing
+\* protected-slots.json may also fail (~writesHealthy).
 RestoreManifestReadFail ==
     /\ ~running
     /\ ~writesHealthy
@@ -443,7 +505,10 @@ RestoreManifestReadFail ==
           /\ memTabs' = ZeroTabs
           /\ dirty' = FALSE
           /\ diskBackup' = diskBackup \cup newBackups
-          /\ diskProtected' = (diskProtected \ copiedSlots) \cup failedCopies
+          /\ \/ /\ diskProtected' = (diskProtected \ copiedSlots) \cup failedCopies
+                /\ pendingProtected' = {}
+             \/ /\ UNCHANGED diskProtected
+                /\ pendingProtected' = failedCopies
           /\ UNCHANGED <<nextGen, lastGen, jobPhase, jobGen, jobSnap, jobSlots,
                          diskSlots, hasManifest, diskManifest,
                          discarded, everOnDisk, writesHealthy>>
@@ -452,7 +517,7 @@ RestoreManifestReadFail ==
 Stabilize ==
     /\ ~writesHealthy
     /\ writesHealthy' = TRUE
-    /\ UNCHANGED <<running, memTabs, dirty, nextGen, lastGen,
+    /\ UNCHANGED <<running, memTabs, dirty, nextGen, lastGen, pendingProtected,
                    jobPhase, jobGen, jobSnap, jobSlots,
                    diskSlots, hasManifest, diskManifest, diskProtected, diskBackup,
                    discarded, everOnDisk>>
@@ -471,6 +536,7 @@ Next ==
     \/ AutosaveWriteSlotsStale
     \/ AutosaveCommitStale
     \/ AutosaveCommitOk
+    \/ AutosaveCommitSkipPrune
     \/ AutosaveCommitFail
     \/ Crash
     \/ RestoreEmpty
@@ -509,12 +575,11 @@ UnsavedDiskTextNeverLost ==
              \/ \E v2 \in (v+1)..MaxVer : <<t, v2>> \in DurablePairs)
 
 \* 3. Liveness: once writes become healthy (and stay healthy) and a tab is open
-\*    and dirty (assuming the finite model has free slot IDs, which is always
-\*    true on a real filesystem with sequential slot-<pid>-<ms>-<seq>.txt names),
-\*    it is eventually saved.
+\*    and dirty, it is eventually saved — unless the finite 4-slot model pool
+\*    (`SlotIds = 1..MaxSlots`) has fewer than 2 free IDs left (impossible on
+\*    disk, where `slot-<pid>-<ms>-<seq>.txt` filenames are unbounded).
 EventuallySaved ==
-    (writesHealthy /\ running /\ dirty /\ Cardinality(FreeSlots) >= 2
-     /\ \E t \in Tabs : memTabs[t] > 0)
-        ~> (~dirty /\ jobPhase = "none")
+    (writesHealthy /\ running /\ dirty /\ \E t \in Tabs : memTabs[t] > 0)
+        ~> ((~dirty /\ jobPhase = "none") \/ Cardinality(FreeSlots) < 2)
 
 =============================================================================
