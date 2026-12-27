@@ -433,6 +433,11 @@ pub struct RootView {
     pub context_menu: Option<ContextMenu>,
     pub force_close: bool,
     pub session_dirty_at: Option<Instant>,
+    /// First time the session became dirty since the last save, so nonstop
+    /// typing cannot defer autosave past `SNAPSHOT_MAX_IDLE_WAIT`.
+    pub session_first_dirty_at: Option<Instant>,
+    /// Earliest time to retry after a failed background session save.
+    pub session_retry_after: Option<Instant>,
     /// When the session cache was last written from this window.
     pub session_saved_at: Option<Instant>,
     pub next_external_check: Instant,
@@ -636,6 +641,8 @@ impl RootView {
             context_menu: None,
             force_close: false,
             session_dirty_at: None,
+            session_first_dirty_at: None,
+            session_retry_after: None,
             session_saved_at: None,
             next_external_check: Instant::now(),
             external_reload_in_flight: false,
@@ -1064,7 +1071,9 @@ impl RootView {
     }
 
     pub(crate) fn mark_session_dirty(&mut self) {
-        self.session_dirty_at = Some(Instant::now());
+        let now = Instant::now();
+        self.session_first_dirty_at.get_or_insert(now);
+        self.session_dirty_at = Some(now);
     }
 
     pub(crate) fn set_zoom(&mut self, zoom: f32, window: &mut Window, cx: &mut Context<Self>) {

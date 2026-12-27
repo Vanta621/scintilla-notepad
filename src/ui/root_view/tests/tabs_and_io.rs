@@ -733,3 +733,104 @@ fn tab_transfer_preserves_undo_history_and_blocks_during_save_or_modal(
         "source 1-tab window must close silently after transferring its sole tab"
     );
 }
+
+#[test]
+fn autosave_max_wait_and_retry_backoff_schedule_correctly() {
+    use super::super::session_tick::{SNAPSHOT_RETRY_DELAY, session_save_is_due};
+    use crate::session::{SNAPSHOT_IDLE, SNAPSHOT_MAX_IDLE_WAIT};
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    // Continuous typing (last edit 100ms ago < 600ms idle) is deferred while
+    // first_dirty_at is recent, but fires once SNAPSHOT_MAX_IDLE_WAIT elapses.
+    let recent_edit = now - Duration::from_millis(100);
+    assert!(!session_save_is_due(
+        now,
+        Some(recent_edit),
+        Some(now - Duration::from_secs(2)),
+        None,
+        None,
+        128,
+    ));
+    assert!(session_save_is_due(
+        now,
+        Some(recent_edit),
+        Some(now - SNAPSHOT_MAX_IDLE_WAIT),
+        None,
+        None,
+        128,
+    ));
+
+    // After a failed save sets retry_after, due stays false until backoff
+    // expires, then becomes true automatically without another edit.
+    let old_dirty = now - SNAPSHOT_IDLE - Duration::from_secs(1);
+    assert!(!session_save_is_due(
+        now,
+        Some(old_dirty),
+        Some(old_dirty),
+        None,
+        Some(now + SNAPSHOT_RETRY_DELAY),
+        128,
+    ));
+    assert!(session_save_is_due(
+        now + SNAPSHOT_RETRY_DELAY,
+        Some(old_dirty),
+        Some(old_dirty),
+        None,
+        Some(now + SNAPSHOT_RETRY_DELAY),
+        128,
+    ));
+}
+
+#[gpui::test]
+fn closing_secondary_window_marks_remaining_window_session_dirty(cx: &mut gpui::TestAppContext) {
+    let (root_a, vcx_a) = setup_root_view_with_text(cx, "window A".to_owned());
+    let moved_id = vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, cx| {
+            view.new_tab(cx);
+            view.active_tab().expect("active").id
+        })
+    });
+    assert!(vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, cx| {
+            view.detach_tab_to_new_window(moved_id, None, cx)
+        })
+    }));
+    vcx_a.cx.run_until_parked();
+
+    let root_b = vcx_a.cx.update(|cx| {
+        let roots = crate::ui::lock_shared(&root_a.read(cx).shared)
+            .roots
+            .clone();
+        roots
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .find(|e| e.entity_id() != root_a.entity_id())
+            .expect("window B")
+    });
+
+    // Clear dirty on Window B, then close clean Window A: Window B must become
+    // session-dirty so the manifest is rewritten without Window A.
+    vcx_a.cx.update(|cx| {
+        root_b.update(cx, |view, _cx| {
+            view.session_dirty_at = None;
+            view.session_first_dirty_at = None;
+        });
+    });
+    let should_close = vcx_a.update(|window, cx| {
+        root_a.update(cx, |view, cx| {
+            // Make Window A clean so CloseWithoutSessionWrite runs.
+            let ver = view.tabs[0].buffer.version();
+            view.tabs[0].saved_version = ver;
+            view.tabs[0].refresh_dirty();
+            view.on_should_close(window, cx)
+        })
+    });
+    assert!(should_close);
+    assert!(
+        vcx_a
+            .cx
+            .read_entity(&root_b, |v, _| v.session_dirty_at.is_some()),
+        "closing a secondary window must mark a remaining window session-dirty"
+    );
+}

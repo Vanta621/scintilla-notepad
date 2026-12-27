@@ -124,21 +124,13 @@ impl RootView {
     /// manifest drops this closed window.
     fn close_window_after_last_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.session_dirty_at = None;
+        self.session_first_dirty_at = None;
         self.force_close = true;
         if cx.windows().len() <= 1 {
             let store = crate::ui::lock_shared(&self.shared).store.clone();
             let _ = store.clear_session();
         } else {
-            let self_id = cx.entity_id();
-            let roots = crate::ui::lock_shared(&self.shared).roots.clone();
-            for weak in roots {
-                if let Some(other) = weak.upgrade()
-                    && other.entity_id() != self_id
-                {
-                    other.update(cx, |v, _cx| v.mark_session_dirty());
-                    break;
-                }
-            }
+            self.mark_other_window_session_dirty(cx);
         }
         if let Some(w) = window {
             w.remove_window();
@@ -393,9 +385,12 @@ impl RootView {
             }
             SaveCompletion::CloseWindow => {
                 self.session_dirty_at = None;
+                self.session_first_dirty_at = None;
                 if cx.windows().len() <= 1 {
                     let s = crate::ui::lock_shared(&self.shared);
                     let _ = s.store.clear_session();
+                } else {
+                    self.mark_other_window_session_dirty(cx);
                 }
                 self.force_close = true;
                 window.remove_window();
@@ -785,6 +780,7 @@ impl RootView {
             }
             SaveCompletion::CloseWindow => {
                 self.session_dirty_at = None;
+                self.session_first_dirty_at = None;
                 if cx.windows().len() <= 1 {
                     if self.settings().remember_session {
                         // Every tab was just saved to its own file.
@@ -795,6 +791,8 @@ impl RootView {
                         let s = crate::ui::lock_shared(&self.shared);
                         let _ = s.store.clear_session();
                     }
+                } else {
+                    self.mark_other_window_session_dirty(cx);
                 }
                 self.force_close = true;
                 if let Some(handle) = self.window_handle {

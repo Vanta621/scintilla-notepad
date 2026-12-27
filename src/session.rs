@@ -543,6 +543,8 @@ pub fn lock_recovering<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Pause after the last change before the session cache is written.
 pub const SNAPSHOT_IDLE: Duration = Duration::from_millis(600);
+/// Upper bound on how long continuous edits can defer a background snapshot.
+pub const SNAPSHOT_MAX_IDLE_WAIT: Duration = Duration::from_secs(5);
 const SNAPSHOT_MAX_INTERVAL: Duration = Duration::from_secs(60);
 const SNAPSHOT_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
 
@@ -565,6 +567,45 @@ pub struct SessionStore {
     recent_lock: Arc<Mutex<()>>,
     next_recent_generation: Arc<AtomicU64>,
     last_recent_generation: Arc<AtomicU64>,
+}
+
+/// Outcome of loading the persisted session at startup.
+pub enum SessionLoadResult {
+    /// `manifest.json` does not exist (clean start).
+    Empty,
+    /// Manifest parsed; `warning` is `Some` when one or more referenced
+    /// snapshot slots could not be read/decoded (a backup copy of `session/`
+    /// was saved before returning so later snapshots cannot prune lost text).
+    Loaded {
+        manifest: SessionManifest,
+        slots: Vec<Option<Rope>>,
+        warning: Option<String>,
+    },
+    /// `manifest.json` existed but failed to read or parse after brief retry;
+    /// `session/` was backed up before returning.
+    Failed { warning: String },
+}
+
+fn retry_io<T>(
+    attempts: usize,
+    delay: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let tries = attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..tries {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < tries {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("retry failed")))
 }
 
 impl SessionStore {
@@ -830,23 +871,25 @@ impl SessionStore {
         }
     }
 
-    /// Back up an unparseable `manifest.json` and any existing slot files in
-    /// `session/` into a dedicated `corrupt-<ts>` folder so subsequent saves
-    /// cannot overwrite unrecovered work.
-    fn backup_corrupt_session(&self) {
+    /// Back up `manifest.json` and any existing `.txt` slot files in `session/`
+    /// into a dedicated `<prefix>-<ts>` folder so subsequent saves cannot
+    /// overwrite or prune unrecovered work.
+    fn backup_session_dir(&self, prefix: &str) -> Option<PathBuf> {
         let dir = self.session_dir();
-        let manifest_path = self.manifest_path();
-        if !manifest_path.exists() {
-            return;
+        if !dir.exists() {
+            return None;
         }
         let epoch_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let backup_dir = dir.join(format!("corrupt-{epoch_ms}"));
+        let backup_dir = dir.join(format!("{prefix}-{epoch_ms}"));
         if fs::create_dir(&backup_dir).is_err() {
-            return;
+            return None;
         }
-        let _ = fs::copy(&manifest_path, backup_dir.join("manifest.json"));
+        let manifest_path = self.manifest_path();
+        if manifest_path.is_file() {
+            let _ = fs::copy(&manifest_path, backup_dir.join("manifest.json"));
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -854,6 +897,90 @@ impl SessionStore {
                     let _ = fs::copy(&path, backup_dir.join(entry.file_name()));
                 }
             }
+        }
+        Some(backup_dir)
+    }
+
+    /// Load the manifest plus each tab's restored snapshot slot with retry and
+    /// backup protection:
+    /// - Only `ErrorKind::NotFound` on `manifest.json` is treated as "no session".
+    /// - Any other read/parse failure on `manifest.json`, or any read/decode
+    ///   failure on a referenced slot, retries briefly, copies `session/` to a
+    ///   backup folder before any future save can prune it, and returns a
+    ///   user-facing warning for the startup banner.
+    pub fn load_session_checked(&self) -> SessionLoadResult {
+        let manifest_path = self.manifest_path();
+        let text = match retry_io(3, Duration::from_millis(25), || {
+            fs::read_to_string(&manifest_path)
+        }) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return SessionLoadResult::Empty,
+            Err(e) => {
+                let backup = self.backup_session_dir("corrupt");
+                let suffix = backup
+                    .as_ref()
+                    .map(|p| format!(" Backed up to {}.", p.display()))
+                    .unwrap_or_default();
+                return SessionLoadResult::Failed {
+                    warning: format!("Could not read saved session ({e}).{suffix}"),
+                };
+            }
+        };
+        let manifest: SessionManifest = match serde_json::from_str(&text) {
+            Ok(m) => m,
+            Err(e) => {
+                let backup = self.backup_session_dir("corrupt");
+                let suffix = backup
+                    .as_ref()
+                    .map(|p| format!(" Backed up to {}.", p.display()))
+                    .unwrap_or_default();
+                return SessionLoadResult::Failed {
+                    warning: format!("Saved session manifest was unreadable ({e}).{suffix}"),
+                };
+            }
+        };
+        let mut buffers = Vec::new();
+        let mut failed_slots = 0usize;
+        for window in &manifest.windows {
+            for tab in &window.tabs {
+                let content = match tab.snapshot_file.as_ref() {
+                    None => None,
+                    Some(f) => {
+                        let slot_path = self.session_dir().join(f);
+                        match retry_io(3, Duration::from_millis(25), || {
+                            let file = fs::File::open(&slot_path)?;
+                            codec::decode(file, Some(Encoding::Utf8))
+                        }) {
+                            Ok(decoded) => Some(decoded.text),
+                            Err(_) => {
+                                failed_slots += 1;
+                                None
+                            }
+                        }
+                    }
+                };
+                buffers.push(content);
+            }
+        }
+        let warning = if failed_slots > 0 {
+            let backup = self.backup_session_dir("partial");
+            let suffix = backup
+                .as_ref()
+                .map(|p| format!(" Backed up to {}.", p.display()))
+                .unwrap_or_default();
+            let noun = if failed_slots == 1 {
+                "1 unsaved tab snapshot"
+            } else {
+                "some unsaved tab snapshots"
+            };
+            Some(format!("Could not restore {noun}.{suffix}"))
+        } else {
+            None
+        };
+        SessionLoadResult::Loaded {
+            manifest,
+            slots: buffers,
+            warning,
         }
     }
 
@@ -863,33 +990,12 @@ impl SessionStore {
     /// - `None` when `tab.snapshot_file` is `None` (clean file-backed tab)
     ///   or when the referenced slot file is missing/unreadable.
     pub fn load_session_slots(&self) -> Option<(SessionManifest, Vec<Option<Rope>>)> {
-        let manifest_path = self.manifest_path();
-        let text = match fs::read_to_string(&manifest_path) {
-            Ok(t) => t,
-            Err(_) => return None,
-        };
-        let manifest: SessionManifest = match serde_json::from_str(&text) {
-            Ok(m) => m,
-            Err(_) => {
-                self.backup_corrupt_session();
-                return None;
-            }
-        };
-        let mut buffers = Vec::new();
-        for window in &manifest.windows {
-            for tab in &window.tabs {
-                let content = tab
-                    .snapshot_file
-                    .as_ref()
-                    .and_then(|f| {
-                        let file = fs::File::open(self.session_dir().join(f)).ok()?;
-                        codec::decode(file, Some(Encoding::Utf8)).ok()
-                    })
-                    .map(|decoded| decoded.text);
-                buffers.push(content);
-            }
+        match self.load_session_checked() {
+            SessionLoadResult::Loaded {
+                manifest, slots, ..
+            } => Some((manifest, slots)),
+            SessionLoadResult::Empty | SessionLoadResult::Failed { .. } => None,
         }
-        Some((manifest, buffers))
     }
 
     /// Load the manifest plus every snapshot text, in tab order.
@@ -906,11 +1012,22 @@ impl SessionStore {
         self.last_save_generation
             .store(generation, Ordering::SeqCst);
         written.clear();
+        // Delete manifest.json first so a crash partway through cannot leave
+        // a manifest pointing at deleted slot files.
+        let manifest_path = self.manifest_path();
+        if let Err(err) = fs::remove_file(&manifest_path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
         let dir = self.session_dir();
         if dir.exists() {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         Ok(())
@@ -1481,5 +1598,92 @@ mod tests {
             .expect("newer save succeeds");
         assert!(store.load_session().is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_manifest_or_slot_backs_up_session_and_returns_warning() {
+        // Case A: manifest.json exists as a directory -> non-NotFound read error.
+        let dir_a = temp_config("unreadable-manifest");
+        let store_a = SessionStore::new(dir_a.clone());
+        fs::create_dir_all(store_a.manifest_path()).expect("manifest dir");
+        fs::write(store_a.session_dir().join("tab-0.txt"), "unsaved gold").expect("seed slot");
+
+        match store_a.load_session_checked() {
+            SessionLoadResult::Failed { warning } => {
+                assert!(warning.contains("Backed up"), "warning={warning}");
+            }
+            _ => panic!("non-NotFound manifest read failure must report Failed, not Empty"),
+        }
+        let backup_a = fs::read_dir(store_a.session_dir())
+            .expect("read_dir")
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("corrupt-"))
+            .expect("backup folder created")
+            .path();
+        assert_eq!(
+            fs::read_to_string(backup_a.join("tab-0.txt")).expect("backed up slot"),
+            "unsaved gold"
+        );
+        let _ = fs::remove_dir_all(&dir_a);
+
+        // Case B: manifest parses, but one referenced slot is missing/unreadable.
+        let dir_b = temp_config("unreadable-slot");
+        let store_b = SessionStore::new(dir_b.clone());
+        let manifest = SessionManifest {
+            windows: vec![WindowSnap {
+                tabs: vec![
+                    TabSnap {
+                        path: None,
+                        snapshot_file: Some("good.txt".to_owned()),
+                        encoding: Encoding::Utf8.label().to_owned(),
+                        eol: LineEnding::Lf.label().to_owned(),
+                        cursor: 0,
+                        scroll_line: 0,
+                    },
+                    TabSnap {
+                        path: None,
+                        snapshot_file: Some("missing.txt".to_owned()),
+                        encoding: Encoding::Utf8.label().to_owned(),
+                        eol: LineEnding::Lf.label().to_owned(),
+                        cursor: 0,
+                        scroll_line: 0,
+                    },
+                ],
+                active: 0,
+                sidebar_collapsed: false,
+                bounds: None,
+                maximized: false,
+                zoom: 1.0,
+            }],
+        };
+        fs::create_dir_all(store_b.session_dir()).expect("mkdir");
+        write_json_atomic(&store_b.manifest_path(), &manifest).expect("write manifest");
+        fs::write(store_b.session_dir().join("good.txt"), "still intact").expect("seed good");
+
+        match store_b.load_session_checked() {
+            SessionLoadResult::Loaded { slots, warning, .. } => {
+                assert_eq!(
+                    slots[0].as_ref().map(|r| r.to_string()),
+                    Some("still intact".to_owned())
+                );
+                assert!(slots[1].is_none());
+                assert!(
+                    warning.as_deref().is_some_and(|w| w.contains("Backed up")),
+                    "warning={warning:?}"
+                );
+            }
+            _ => panic!("partial slot failure should still load good tabs with a warning"),
+        }
+        let backup_b = fs::read_dir(store_b.session_dir())
+            .expect("read_dir")
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("partial-"))
+            .expect("partial backup folder created")
+            .path();
+        assert_eq!(
+            fs::read_to_string(backup_b.join("good.txt")).expect("backed up good slot"),
+            "still intact"
+        );
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

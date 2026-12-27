@@ -11,7 +11,8 @@ use crate::cancel::CancelOnDrop;
 use crate::file_io;
 use crate::ipc::IpcRequest;
 use crate::session::{
-    OpenMode, SNAPSHOT_IDLE, SessionManifest, TabSnap, WindowSnap, snapshot_interval,
+    OpenMode, SNAPSHOT_IDLE, SNAPSHOT_MAX_IDLE_WAIT, SessionManifest, TabSnap, WindowSnap,
+    snapshot_interval,
 };
 use crate::spellcheck::{
     SpellResult, correction_for_range, evaluate_boundary_autocorrect, is_code_or_config_path,
@@ -30,6 +31,35 @@ const SPELLCHECK_CHARS: usize = 200_000;
 
 const EXTERNAL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Delay before retrying a failed background session snapshot.
+pub(crate) const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Pure due-check for background session snapshots: fires once either the
+/// short idle debounce (`SNAPSHOT_IDLE`) OR the maximum continuous-edit wait
+/// (`SNAPSHOT_MAX_IDLE_WAIT`) has elapsed, subject to the large-buffer
+/// interval and any retry backoff after a failed save.
+pub(crate) fn session_save_is_due(
+    now: Instant,
+    dirty_at: Option<Instant>,
+    first_dirty_at: Option<Instant>,
+    saved_at: Option<Instant>,
+    retry_after: Option<Instant>,
+    unsaved_bytes: usize,
+) -> bool {
+    let Some(dirty) = dirty_at else {
+        return false;
+    };
+    if retry_after.is_some_and(|r| now < r) {
+        return false;
+    }
+    let idle_ok = now.saturating_duration_since(dirty) >= SNAPSHOT_IDLE;
+    let max_wait_ok =
+        first_dirty_at.is_some_and(|f| now.saturating_duration_since(f) >= SNAPSHOT_MAX_IDLE_WAIT);
+    let interval_ok = saved_at
+        .is_none_or(|s| now.saturating_duration_since(s) >= snapshot_interval(unsaved_bytes));
+    (idle_ok || max_wait_ok) && interval_ok
+}
+
 /// After a reload, wait this many times its duration before the next
 /// one, so a large file that keeps growing does not reload nonstop.
 const RELOAD_REST_FACTOR: u32 = 4;
@@ -45,7 +75,7 @@ impl RootView {
         }
         self.tabs[self.active].rev += 1;
         self.tabs[self.active].refresh_dirty();
-        self.session_dirty_at = Some(Instant::now());
+        self.mark_session_dirty();
         {
             let tab = &mut self.tabs[self.active];
             let spell_opts = settings.spell_options();
@@ -178,17 +208,30 @@ impl RootView {
                     async move { store.save_session_generation(generation, &manifest, &buffers) },
                 )
                 .await;
-            if let Err(err) = res {
-                async_cx.update(|cx| {
-                    if let Some(view) = weak.upgrade() {
-                        view.update(cx, |v, cx| {
-                            v.banner = Some(super::Banner::Error(format!(
-                                "Could not back up session: {err}"
-                            )));
-                            cx.notify();
-                        });
-                    }
-                });
+            match res {
+                Ok(()) => {
+                    async_cx.update(|cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |v, _cx| {
+                                v.session_retry_after = None;
+                            });
+                        }
+                    });
+                }
+                Err(err) => {
+                    async_cx.update(|cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |v, cx| {
+                                v.banner = Some(super::Banner::Error(format!(
+                                    "Could not back up session: {err}"
+                                )));
+                                v.session_retry_after = Some(Instant::now() + SNAPSHOT_RETRY_DELAY);
+                                v.mark_session_dirty();
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
             }
         })
         .detach();
@@ -302,11 +345,30 @@ impl RootView {
     }
 
     fn session_save_due(&self) -> bool {
-        self.session_dirty_at
-            .is_some_and(|at| at.elapsed() >= SNAPSHOT_IDLE)
-            && self
-                .session_saved_at
-                .is_none_or(|at| at.elapsed() >= snapshot_interval(self.unsaved_bytes()))
+        session_save_is_due(
+            Instant::now(),
+            self.session_dirty_at,
+            self.session_first_dirty_at,
+            self.session_saved_at,
+            self.session_retry_after,
+            self.unsaved_bytes(),
+        )
+    }
+
+    /// Mark one other live window session-dirty so that closing this
+    /// non-last window causes the remaining window to rewrite the manifest
+    /// without it.
+    pub(super) fn mark_other_window_session_dirty(&self, cx: &mut Context<Self>) {
+        let self_id = cx.entity_id();
+        let roots = crate::ui::lock_shared(&self.shared).roots.clone();
+        for weak in roots {
+            if let Some(other) = weak.upgrade()
+                && other.entity_id() != self_id
+            {
+                other.update(cx, |v, _cx| v.mark_session_dirty());
+                break;
+            }
+        }
     }
 
     fn maybe_load_fonts(&mut self, cx: &mut Context<Self>) {
@@ -383,6 +445,7 @@ impl RootView {
                 self.session_saved_at = Some(Instant::now());
             }
             self.session_dirty_at = None;
+            self.session_first_dirty_at = None;
         }
 
         if Instant::now() >= self.next_external_check {
@@ -845,6 +908,8 @@ impl RootView {
             }
             CloseAction::CloseWithoutSessionWrite => {
                 self.session_dirty_at = None;
+                self.session_first_dirty_at = None;
+                self.mark_other_window_session_dirty(cx);
                 true
             }
             CloseAction::PromptSave => {

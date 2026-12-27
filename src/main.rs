@@ -17,7 +17,7 @@ use scintilla_notepad::ipc::{
     InstanceOwnership, IpcRequest, Ownership, acquire_ownership, current_pipe_name, serve, try_send,
 };
 use scintilla_notepad::session::{
-    OpenMode, RecentState, SessionStore, TabSnap, WindowSnap, resolve_config_dir,
+    OpenMode, RecentState, SessionLoadResult, SessionStore, TabSnap, WindowSnap, resolve_config_dir,
 };
 use scintilla_notepad::spellcheck::SpellService;
 use scintilla_notepad::ui::root_view::{
@@ -267,9 +267,15 @@ fn merge_files_into_spec(
     (merged, error)
 }
 
-fn specs_from_session(store: &SessionStore) -> Vec<WindowSpec> {
-    let Some((manifest, slots)) = store.load_session_slots() else {
-        return Vec::new();
+fn specs_from_session_checked(store: &SessionStore) -> (Vec<WindowSpec>, Option<String>) {
+    let (manifest, slots, mut warning) = match store.load_session_checked() {
+        SessionLoadResult::Empty => return (Vec::new(), None),
+        SessionLoadResult::Failed { warning } => return (Vec::new(), Some(warning)),
+        SessionLoadResult::Loaded {
+            manifest,
+            slots,
+            warning,
+        } => (manifest, slots, warning),
     };
     let mut slot_iter = slots.into_iter();
     let mut specs = Vec::new();
@@ -300,10 +306,15 @@ fn specs_from_session(store: &SessionStore) -> Vec<WindowSpec> {
                 size: gpui::size(gpui::px(w), gpui::px(h)),
             }),
             maximized: window.maximized,
-            initial_error: None,
+            initial_error: warning.take(),
         });
     }
-    specs
+    (specs, warning)
+}
+
+#[cfg(test)]
+fn specs_from_session(store: &SessionStore) -> Vec<WindowSpec> {
+    specs_from_session_checked(store).0
 }
 
 fn tabs_len(window: &WindowSnap) -> usize {
@@ -568,10 +579,10 @@ fn main() {
     // below, never instead of the restored ones -- otherwise the first
     // session tick after launch overwrites the manifest with only the
     // file window and every restored tab disappears.
-    let mut initial_specs = if settings.remember_session {
-        specs_from_session(&store)
+    let (mut initial_specs, session_warning) = if settings.remember_session {
+        specs_from_session_checked(&store)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     if let Some(fb) = initial_specs
         .iter()
@@ -581,7 +592,14 @@ fn main() {
         scintilla_notepad::ui::lock_shared(&shared).fallback_bounds = Some(fb);
     }
     if initial_specs.is_empty() && cli.files.is_empty() {
-        initial_specs = vec![RootView::fresh_untitled_spec(&shared, None)];
+        let mut fresh = RootView::fresh_untitled_spec(&shared, None);
+        fresh.initial_error = session_warning;
+        initial_specs = vec![fresh];
+    } else if let Some(warning) = session_warning
+        && let Some(first) = initial_specs.first_mut()
+        && first.initial_error.is_none()
+    {
+        first.initial_error = Some(warning);
     }
     if !cli.files.is_empty() {
         // A restored window holding only pristine empty untitled tabs
