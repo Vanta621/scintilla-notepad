@@ -36,6 +36,7 @@ use crate::theme::Palette;
 
 use super::SharedHandle;
 use super::editor::{EditorCache, EditorLayout, ScrollbarAxis};
+use super::settings::scrollbar::{SettingsScrollbarDrag, SettingsScrollbarTarget};
 use super::text_field::TextField;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,8 +45,16 @@ pub struct ScrollbarDrag {
     pub grab_offset_px: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoscrollTarget {
+    Editor,
+    Settings,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MiddleAutoscroll {
+    /// Which stage surface this autoscroll session drives.
+    pub target: AutoscrollTarget,
     /// Window-space anchor point where middle-click started.
     pub anchor: Point<gpui::Pixels>,
     /// Latest window-space cursor position.
@@ -396,8 +405,9 @@ pub struct RootView {
     pub tab_drop_target: Option<TabDropTarget>,
     pub font_size_slider_bounds: Option<Bounds<gpui::Pixels>>,
     pub font_size_dragging: bool,
-    pub font_list_scrollbar_bounds: Option<Bounds<gpui::Pixels>>,
-    pub font_list_scrollbar_dragging: bool,
+    pub settings_scrollbar_bounds: [Option<Bounds<gpui::Pixels>>; SettingsScrollbarTarget::COUNT],
+    pub settings_scrollbar_drag: Option<SettingsScrollbarDrag>,
+    pub settings_scrollbar_hover: Option<SettingsScrollbarTarget>,
     /// Two-step inline confirmation for "Reset all settings".
     pub settings_reset_armed: bool,
     /// Zero-copy internal clipboard keyed by OS clipboard sequence number
@@ -409,8 +419,9 @@ pub struct RootView {
     pub open_menu: Option<MenuKind>,
     pub recent_sub_open: bool,
     /// Set when an outside-click handler closed an overlay during the
-    /// press; the trigger's click consumes it instead of reopening.
-    pub overlay_out_close: Option<(OverlayId, Point<gpui::Pixels>)>,
+    /// press; the trigger's click (or middle-click autoscroll) consumes it
+    /// only for the matching button and press position, and mouse-up clears it.
+    pub overlay_out_close: Option<(OverlayId, gpui::MouseButton, Point<gpui::Pixels>)>,
     pub settings_popover: Option<SettingsPopover>,
     pub license_open: bool,
     pub find_open: bool,
@@ -473,6 +484,7 @@ pub struct RootView {
     pub status_eol_bounds: Option<Bounds<gpui::Pixels>>,
     pub settings_scroll_handle: gpui::ScrollHandle,
     pub font_list_scroll_handle: gpui::ScrollHandle,
+    pub lang_list_scroll_handle: gpui::ScrollHandle,
     /// Painted bounds of the Font Family/Style rows, captured each frame
     /// so their popovers attach beneath the trigger instead of the window
     /// origin.
@@ -604,8 +616,9 @@ impl RootView {
             tab_drop_target: None,
             font_size_slider_bounds: None,
             font_size_dragging: false,
-            font_list_scrollbar_bounds: None,
-            font_list_scrollbar_dragging: false,
+            settings_scrollbar_bounds: [None; SettingsScrollbarTarget::COUNT],
+            settings_scrollbar_drag: None,
+            settings_scrollbar_hover: None,
             settings_reset_armed: false,
             internal_clipboard: None,
             always_on_top: false,
@@ -673,6 +686,7 @@ impl RootView {
             status_eol_bounds: None,
             settings_scroll_handle: gpui::ScrollHandle::new(),
             font_list_scroll_handle: gpui::ScrollHandle::new(),
+            lang_list_scroll_handle: gpui::ScrollHandle::new(),
             font_family_row_bounds: None,
             font_style_row_bounds: None,
             spell_language_row_bounds: None,
@@ -1089,7 +1103,7 @@ impl RootView {
 
     pub fn overlay_click_consumed(&mut self, id: OverlayId, e: &gpui::ClickEvent) -> bool {
         if let gpui::ClickEvent::Mouse(m) = e
-            && self.overlay_out_close == Some((id, m.down.position))
+            && self.overlay_out_close == Some((id, m.down.button, m.down.position))
         {
             self.overlay_out_close = None;
             return true;

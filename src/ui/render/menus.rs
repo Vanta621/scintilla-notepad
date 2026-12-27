@@ -111,7 +111,7 @@ impl RootView {
             .text_size(px(13.0))
             .occlude()
             .on_mouse_down_out(cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
-                v.overlay_out_close = Some((OverlayId::Menu(kind), e.position));
+                v.overlay_out_close = Some((OverlayId::Menu(kind), e.button, e.position));
                 if !v.recent_sub_open {
                     v.open_menu = None;
                     v.recent_sub_open = false;

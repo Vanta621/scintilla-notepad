@@ -236,6 +236,8 @@ pub struct Settings {
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 268.0;
 pub const SIDEBAR_WIDTH_MIN: f32 = 180.0;
 pub const SIDEBAR_WIDTH_MAX: f32 = 480.0;
+pub const FONT_SIZE_MIN: f32 = 6.0;
+pub const FONT_SIZE_MAX: f32 = 72.0;
 
 fn default_sidebar_width() -> f32 {
     DEFAULT_SIDEBAR_WIDTH
@@ -441,7 +443,7 @@ impl Settings {
         if !self.font_size.is_finite() || self.font_size <= 0.0 {
             self.font_size = default_font_size();
         } else {
-            self.font_size = self.font_size.clamp(6.0, 72.0);
+            self.font_size = self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
         }
         if !self.zoom.is_finite() || self.zoom <= 0.0 {
             self.zoom = default_zoom();

@@ -29,7 +29,7 @@ pub(super) fn popover_panel(
         .text_size(px(13.0))
         .occlude()
         .on_mouse_down_out(cx.listener(move |v, e: &gpui::MouseDownEvent, _w, cx| {
-            v.overlay_out_close = Some((id, e.position));
+            v.overlay_out_close = Some((id, e.button, e.position));
             v.settings_popover = None;
             cx.notify();
         }))
@@ -59,6 +59,9 @@ pub(super) struct PopoverRowSpec {
     pub(super) anchor_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub(super) popover: Div,
     pub(super) tooltips: crate::session::TooltipMode,
+    /// When `Some`, the row stays mounted (preserving layout) in a dimmed,
+    /// non-interactive state with this tooltip reason.
+    pub(super) disabled_reason: Option<&'static str>,
 }
 
 pub(super) fn settings_popover_row(
@@ -75,6 +78,7 @@ pub(super) fn settings_popover_row(
         anchor_bounds,
         popover,
         tooltips,
+        disabled_reason,
     } = spec;
     let mut row = div()
         .id(id)
@@ -88,33 +92,42 @@ pub(super) fn settings_popover_row(
         .rounded_md()
         .bg(palette.card)
         .border_1()
-        .border_color(palette.border)
-        .cursor_pointer()
-        .hover(|s| {
-            s.bg(palette.panel)
-                .border_color(palette.accent.opacity(0.65))
-        })
-        .when(tooltips.shows_detailed(), |d| {
-            d.tooltip(move |_w, cx| crate::ui::tooltip::tip("Click to choose", palette, cx))
-        })
-        .on_click(cx.listener(move |v, e, _w, cx| {
-            if v.overlay_click_consumed(overlay, e) {
+        .border_color(palette.border);
+    if let Some(reason) = disabled_reason {
+        let show_tip = tooltips.shows_standard();
+        row = row.opacity(0.42).when(show_tip, |d| {
+            d.tooltip(move |_w, cx| crate::ui::tooltip::tip(reason, palette, cx))
+        });
+    } else {
+        row = row
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(palette.panel)
+                    .border_color(palette.accent.opacity(0.65))
+            })
+            .when(tooltips.shows_detailed(), |d| {
+                d.tooltip(move |_w, cx| crate::ui::tooltip::tip("Click to choose", palette, cx))
+            })
+            .on_click(cx.listener(move |v, e, _w, cx| {
+                if v.overlay_click_consumed(overlay, e) {
+                    cx.notify();
+                    return;
+                }
+                let target = match overlay {
+                    OverlayId::FontPopover => SettingsPopover::Font,
+                    OverlayId::StylePopover => SettingsPopover::Style,
+                    OverlayId::LanguagePopover => SettingsPopover::Language,
+                    OverlayId::Menu(_) | OverlayId::StatusEncoding | OverlayId::StatusEol => return,
+                };
+                v.settings_popover = if v.settings_popover == Some(target) {
+                    None
+                } else {
+                    Some(target)
+                };
                 cx.notify();
-                return;
-            }
-            let target = match overlay {
-                OverlayId::FontPopover => SettingsPopover::Font,
-                OverlayId::StylePopover => SettingsPopover::Style,
-                OverlayId::LanguagePopover => SettingsPopover::Language,
-                OverlayId::Menu(_) | OverlayId::StatusEncoding | OverlayId::StatusEol => return,
-            };
-            v.settings_popover = if v.settings_popover == Some(target) {
-                None
-            } else {
-                Some(target)
-            };
-            cx.notify();
-        }))
+            }));
+    }
+    row = row
         .child(div().text_size(px(13.0)).child(label.to_owned()))
         .child(
             div()
@@ -150,7 +163,7 @@ pub(super) fn settings_popover_row(
     .absolute()
     .inset_0();
     row = row.child(capture);
-    if open {
+    if open && disabled_reason.is_none() {
         // Attach to the trigger's bottom-right (where the value and ▾ sit)
         // and let the anchored element flip above when the window bottom is
         // near.

@@ -80,6 +80,8 @@ impl RootView {
         self.recent_sub_open = false;
         self.context_menu = None;
         self.settings_popover = None;
+        self.middle_autoscroll = None;
+        self.middle_autoscroll_animating = false;
         let _ = window;
         cx.notify();
     }
@@ -204,9 +206,14 @@ impl gpui::Render for RootView {
         }
 
         if let Some(auto) = self.middle_autoscroll
-            && self.stage == Stage::Editor
+            && ((auto.target == super::root_view::AutoscrollTarget::Editor
+                && self.stage == Stage::Editor)
+                || (auto.target == super::root_view::AutoscrollTarget::Settings
+                    && self.stage == Stage::Settings
+                    && !self.license_open))
         {
-            let allow_h = !settings.word_wrap;
+            let allow_h =
+                auto.target == super::root_view::AutoscrollTarget::Editor && !settings.word_wrap;
             let dx = f32::from(auto.cursor.x - auto.anchor.x);
             let dy = f32::from(auto.cursor.y - auto.anchor.y);
             let cursor = pointer::autoscroll_cursor_style(dx, dy, allow_h);

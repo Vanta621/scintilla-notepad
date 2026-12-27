@@ -596,7 +596,7 @@ impl RootView {
             .text_size(px(13.0))
             .occlude()
             .on_mouse_down_out(cx.listener(move |v, e: &MouseDownEvent, _w, cx| {
-                v.overlay_out_close = Some((kind.overlay_id(), e.position));
+                v.overlay_out_close = Some((kind.overlay_id(), e.button, e.position));
                 v.status_menu = None;
                 cx.notify();
             }));

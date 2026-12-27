@@ -9,8 +9,11 @@ use gpui::{
 
 use super::super::editor::ScrollbarAxis;
 use super::super::root_view::{
-    ContextMenu, MiddleAutoscroll, RootView, ScrollbarDrag, SidebarDrag, SidebarResizeDrag,
-    SpellTarget, Stage,
+    AutoscrollTarget, ContextMenu, MiddleAutoscroll, RootView, ScrollbarDrag, SidebarDrag,
+    SidebarResizeDrag, SpellTarget, Stage,
+};
+use super::super::settings::scrollbar::{
+    ScrollThumbMetrics, ScrollbarHit, SettingsScrollbarDrag, SettingsScrollbarTarget,
 };
 
 pub(crate) const AUTOSCROLL_DEADZONE_PX: f32 = 14.0;
@@ -98,7 +101,7 @@ impl RootView {
             if self.middle_autoscroll.is_some() {
                 self.stop_middle_autoscroll(cx);
             } else {
-                self.start_middle_autoscroll(event.position, window, cx);
+                self.start_middle_autoscroll(AutoscrollTarget::Editor, event.position, window, cx);
             }
             cx.stop_propagation();
             return;
@@ -333,16 +336,15 @@ impl RootView {
             cx.notify();
             return;
         }
-        if self.font_list_scrollbar_dragging {
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.font_list_scrollbar_dragging = false;
+        if self.settings_scrollbar_drag.is_some() {
+            if self.stage != Stage::Settings || event.pressed_button != Some(MouseButton::Left) {
+                self.settings_scrollbar_drag = None;
                 cx.notify();
-                return;
-            }
-            if let Some(bounds) = self.font_list_scrollbar_bounds {
-                self.apply_font_list_scroll_from_y(event.position.y, bounds, cx);
             }
             return;
+        }
+        if self.stage != Stage::Settings && self.settings_scrollbar_hover.take().is_some() {
+            cx.notify();
         }
         if self.font_size_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
@@ -510,6 +512,12 @@ impl RootView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .overlay_out_close
+            .is_some_and(|(_, btn, _)| btn == MouseButton::Middle)
+        {
+            self.overlay_out_close = None;
+        }
         if self.middle_autoscroll.is_some_and(|s| s.dragged) {
             self.stop_middle_autoscroll(cx);
         }
@@ -517,15 +525,19 @@ impl RootView {
 
     pub(crate) fn start_middle_autoscroll(
         &mut self,
+        target: AutoscrollTarget,
         anchor: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
+        self.settings_popover = None;
         self.is_selecting = false;
         self.drag_word = None;
         self.scrollbar_drag = None;
+        self.settings_scrollbar_drag = None;
         self.middle_autoscroll = Some(MiddleAutoscroll {
+            target,
             anchor,
             cursor: anchor,
             dragged: false,
@@ -557,13 +569,18 @@ impl RootView {
 
     fn step_middle_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.middle_autoscroll_animating = false;
-        if self.stage != Stage::Editor {
-            self.middle_autoscroll = None;
-            return;
-        }
         let Some(state) = self.middle_autoscroll.as_mut() else {
             return;
         };
+        let target = state.target;
+        let stage_valid = match target {
+            AutoscrollTarget::Editor => self.stage == Stage::Editor,
+            AutoscrollTarget::Settings => self.stage == Stage::Settings && !self.license_open,
+        };
+        if !stage_valid {
+            self.middle_autoscroll = None;
+            return;
+        }
         let now = Instant::now();
         let dt = now
             .duration_since(state.last_step)
@@ -572,42 +589,60 @@ impl RootView {
         state.last_step = now;
         let dx = f32::from(state.cursor.x - state.anchor.x);
         let dy = f32::from(state.cursor.y - state.anchor.y);
-        let wrap_on = self.settings().word_wrap;
-        let (vx, vy) = autoscroll_velocity_px_per_sec(dx, dy, !wrap_on);
 
-        let mut moved = false;
-        if vy != 0.0 {
-            self.scroll_by_pixels(vy * dt, Some(window));
-            moved = true;
-        }
-        if vx != 0.0 && !wrap_on {
-            let max_scroll_x = self.layout.as_ref().and_then(|layout| {
-                let tab = self.active_tab()?;
-                if layout.tab_id != tab.id {
-                    return None;
-                }
-                let max_row_w = layout
-                    .rows
-                    .iter()
-                    .map(|r| f32::from(r.shaped.width()))
-                    .fold(0.0_f32, f32::max);
-                let view_w = f32::from(layout.bounds.size.width);
-                Some((max_row_w + 16.0 - view_w).max(0.0))
-            });
-            if let Some(tab) = self.active_tab_mut() {
-                let mut next = (tab.scroll_x + vx * dt).max(0.0);
-                if let Some(max_x) = max_scroll_x {
-                    next = next.min(max_x.max(tab.scroll_x));
-                }
-                if (next - tab.scroll_x).abs() > 0.01 {
-                    tab.scroll_x = next;
+        match target {
+            AutoscrollTarget::Editor => {
+                let wrap_on = self.settings().word_wrap;
+                let (vx, vy) = autoscroll_velocity_px_per_sec(dx, dy, !wrap_on);
+
+                let mut moved = false;
+                if vy != 0.0 {
+                    self.scroll_by_pixels(vy * dt, Some(window));
                     moved = true;
                 }
+                if vx != 0.0 && !wrap_on {
+                    let max_scroll_x = self.layout.as_ref().and_then(|layout| {
+                        let tab = self.active_tab()?;
+                        if layout.tab_id != tab.id {
+                            return None;
+                        }
+                        let max_row_w = layout
+                            .rows
+                            .iter()
+                            .map(|r| f32::from(r.shaped.width()))
+                            .fold(0.0_f32, f32::max);
+                        let view_w = f32::from(layout.bounds.size.width);
+                        Some((max_row_w + 16.0 - view_w).max(0.0))
+                    });
+                    if let Some(tab) = self.active_tab_mut() {
+                        let mut next = (tab.scroll_x + vx * dt).max(0.0);
+                        if let Some(max_x) = max_scroll_x {
+                            next = next.min(max_x.max(tab.scroll_x));
+                        }
+                        if (next - tab.scroll_x).abs() > 0.01 {
+                            tab.scroll_x = next;
+                            moved = true;
+                        }
+                    }
+                }
+                if moved {
+                    self.mark_session_dirty();
+                    cx.notify();
+                }
             }
-        }
-        if moved {
-            self.mark_session_dirty();
-            cx.notify();
+            AutoscrollTarget::Settings => {
+                let (_, vy) = autoscroll_velocity_px_per_sec(dx, dy, false);
+                if vy != 0.0 {
+                    let max_y = f32::from(self.settings_scroll_handle.max_offset().y).max(0.0);
+                    let cur_y = -f32::from(self.settings_scroll_handle.offset().y);
+                    let next_y = (cur_y + vy * dt).clamp(0.0, max_y);
+                    if (next_y - cur_y).abs() > 0.01 {
+                        self.settings_scroll_handle
+                            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-next_y)));
+                        cx.notify();
+                    }
+                }
+            }
         }
         self.drive_middle_autoscroll(window, cx);
     }
@@ -638,12 +673,17 @@ impl RootView {
         self.pointer_pos = None;
         self.is_selecting = false;
         self.drag_word = None;
+        if self
+            .overlay_out_close
+            .is_some_and(|(_, btn, _)| btn == MouseButton::Left)
+        {
+            self.overlay_out_close = None;
+        }
         if self.font_size_dragging {
             self.font_size_dragging = false;
             cx.notify();
         }
-        if self.font_list_scrollbar_dragging {
-            self.font_list_scrollbar_dragging = false;
+        if self.settings_scrollbar_drag.take().is_some() {
             cx.notify();
         }
         if self.sidebar_drag.is_some() {
@@ -798,21 +838,93 @@ impl RootView {
         }
     }
 
-    pub(crate) fn apply_font_list_scroll_from_y(
+    pub(crate) fn settings_scroll_handle_for(
+        &self,
+        target: SettingsScrollbarTarget,
+    ) -> &gpui::ScrollHandle {
+        match target {
+            SettingsScrollbarTarget::SettingsPage => &self.settings_scroll_handle,
+            SettingsScrollbarTarget::FontPopover => &self.font_list_scroll_handle,
+            SettingsScrollbarTarget::LanguagePopover => &self.lang_list_scroll_handle,
+        }
+    }
+
+    pub(crate) fn settings_scrollbar_metrics(
+        &self,
+        target: SettingsScrollbarTarget,
+    ) -> Option<ScrollThumbMetrics> {
+        let bounds = self.settings_scrollbar_bounds[target.idx()]?;
+        let handle = self.settings_scroll_handle_for(target);
+        let max_y = f32::from(handle.max_offset().y);
+        let scroll_y = -f32::from(handle.offset().y);
+        ScrollThumbMetrics::compute(bounds, max_y, scroll_y)
+    }
+
+    pub(crate) fn on_settings_scrollbar_hover(
         &mut self,
-        pointer_y: gpui::Pixels,
-        bounds: gpui::Bounds<gpui::Pixels>,
+        target: SettingsScrollbarTarget,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        let max_y = f32::from(self.font_list_scroll_handle.max_offset().y);
-        if max_y <= 0.0 {
+        let next = if hovered {
+            Some(target)
+        } else if self.settings_scrollbar_hover == Some(target) {
+            None
+        } else {
             return;
+        };
+        if self.settings_scrollbar_hover != next {
+            self.settings_scrollbar_hover = next;
+            cx.notify();
         }
-        let h = f32::from(bounds.size.height).max(1.0);
-        let ratio = ((f32::from(pointer_y - bounds.top())) / h).clamp(0.0, 1.0);
-        let target_y = ratio * max_y;
-        self.font_list_scroll_handle
-            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-target_y)));
+    }
+
+    pub(crate) fn on_settings_scrollbar_mouse_down(
+        &mut self,
+        target: SettingsScrollbarTarget,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(metrics) = self.settings_scrollbar_metrics(target) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.settings_scrollbar_hover = Some(target);
+        match metrics.hit_test(f32::from(event.position.y)) {
+            ScrollbarHit::Thumb { grab_offset_px } => {
+                self.settings_scrollbar_drag = Some(SettingsScrollbarDrag {
+                    target,
+                    grab_offset_px,
+                });
+            }
+            ScrollbarHit::TrackAbove => {
+                let handle = self.settings_scroll_handle_for(target);
+                let cur = -f32::from(handle.offset().y);
+                let next = metrics.scroll_y_for_page(cur, false);
+                handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-next)));
+            }
+            ScrollbarHit::TrackBelow => {
+                let handle = self.settings_scroll_handle_for(target);
+                let cur = -f32::from(handle.offset().y);
+                let next = metrics.scroll_y_for_page(cur, true);
+                handle.set_offset(gpui::point(gpui::px(0.0), gpui::px(-next)));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_settings_scrollbar_drag(
+        &mut self,
+        drag: SettingsScrollbarDrag,
+        pointer_y: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(metrics) = self.settings_scrollbar_metrics(drag.target) else {
+            return;
+        };
+        let next = metrics.scroll_y_for_drag(f32::from(pointer_y), drag.grab_offset_px);
+        self.settings_scroll_handle_for(drag.target)
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-next)));
         cx.notify();
     }
 
@@ -825,7 +937,9 @@ impl RootView {
     ) {
         let w = f32::from(bounds.size.width).max(1.0);
         let ratio = ((f32::from(pointer_x - bounds.left())) / w).clamp(0.0, 1.0);
-        let next = (8.0 + ratio * (72.0 - 8.0)).round().clamp(6.0, 72.0);
+        let min = crate::session::FONT_SIZE_MIN;
+        let max = crate::session::FONT_SIZE_MAX;
+        let next = (min + ratio * (max - min)).round().clamp(min, max);
         if (self.settings().font_size - next).abs() > 0.01 {
             self.update_settings(cx, |s| s.font_size = next);
             self.reset_scroll_row_skip();

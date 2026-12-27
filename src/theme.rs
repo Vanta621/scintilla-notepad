@@ -76,6 +76,21 @@ impl ThemeStyle {
     pub fn supports_oled(self) -> bool {
         !matches!(self, Self::System)
     }
+
+    /// Short description shown below the Palette selector in Settings.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Scintilla => {
+                "Warm editorial parchment and ink surfaces with amber accents. Supports Light, Dark, and OLED."
+            }
+            Self::Lagoon => {
+                "Cool slate and deep-water surfaces with teal accents. Supports Light, Dark, and OLED."
+            }
+            Self::System => {
+                "Follows Windows 11 Notepad surfaces and your Windows accent color. OLED is unavailable in System mode."
+            }
+        }
+    }
 }
 
 /// Live Windows accent colors read from Personalization → Colors.

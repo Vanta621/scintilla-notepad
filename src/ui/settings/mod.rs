@@ -2,6 +2,7 @@
 //! autocorrect, session/recents, open mode, wrap, font, and theme.
 
 mod license;
+pub(crate) mod scrollbar;
 mod widgets;
 
 use gpui::{
@@ -10,10 +11,13 @@ use gpui::{
 };
 
 use crate::file_io::{Encoding, LineEnding};
-use crate::session::{DEFAULT_SIDEBAR_WIDTH, OpenMode, Settings, TooltipMode};
+use crate::session::{
+    DEFAULT_SIDEBAR_WIDTH, FONT_SIZE_MAX, FONT_SIZE_MIN, OpenMode, Settings, TooltipMode,
+};
 use crate::theme::{ThemeKind, ThemeStyle};
 
-use super::root_view::{OverlayId, RootView, SettingsPopover, Stage};
+use super::root_view::{AutoscrollTarget, OverlayId, RootView, SettingsPopover, Stage};
+use scrollbar::{SettingsScrollbarTarget, settings_vertical_scrollbar};
 use widgets::{
     PopoverRowSpec, popover_panel, segmented_row, segmented_row_with_disabled,
     settings_popover_row, toggle_row, toggle_row_with_disabled,
@@ -23,6 +27,34 @@ impl RootView {
     pub fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
         let settings = self.settings();
+
+        // Clear stale popover scrollbar geometry whenever a popover is closed
+        // so reopening after scrolling never reads pre-scroll bounds.
+        if self.settings_popover != Some(SettingsPopover::Font) {
+            self.font_popover_scrolled = false;
+            self.settings_scrollbar_bounds[SettingsScrollbarTarget::FontPopover.idx()] = None;
+            if self
+                .settings_scrollbar_drag
+                .is_some_and(|d| d.target == SettingsScrollbarTarget::FontPopover)
+            {
+                self.settings_scrollbar_drag = None;
+            }
+            if self.settings_scrollbar_hover == Some(SettingsScrollbarTarget::FontPopover) {
+                self.settings_scrollbar_hover = None;
+            }
+        }
+        if self.settings_popover != Some(SettingsPopover::Language) {
+            self.settings_scrollbar_bounds[SettingsScrollbarTarget::LanguagePopover.idx()] = None;
+            if self
+                .settings_scrollbar_drag
+                .is_some_and(|d| d.target == SettingsScrollbarTarget::LanguagePopover)
+            {
+                self.settings_scrollbar_drag = None;
+            }
+            if self.settings_scrollbar_hover == Some(SettingsScrollbarTarget::LanguagePopover) {
+                self.settings_scrollbar_hover = None;
+            }
+        }
 
         let section_title = |text: &str, first: bool| {
             let mut d = div()
@@ -121,7 +153,7 @@ impl RootView {
                 .child(text.to_owned())
         };
 
-        let mut col = div()
+        let col = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -129,52 +161,53 @@ impl RootView {
             .min_h_0()
             .bg(palette.bg);
 
-        // Header: Back + title.
-        col = col.child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .pt_4()
-                .pb_3()
-                .child(
-                    div()
-                        .id("settings-back")
-                        .flex_none()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .bg(palette.card)
-                        .border_1()
-                        .border_color(palette.border)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.menu))
-                        .child("← Back")
-                        .on_click(cx.listener(|v, _e, w, cx| {
-                            v.stage = Stage::Editor;
-                            v.license_open = false;
-                            v.settings_reset_armed = false;
-                            let fh = v.focus_handle.clone();
-                            w.focus(&fh, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child("Settings"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(palette.text_dim)
-                        .child("Esc returns to the editor"),
-                ),
-        );
+        // Header: Back + title. Placed inside `#settings-scroll` so the
+        // Settings scrollbar spans the full height right below the titlebar
+        // with no dead gap at the top right.
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .pt_4()
+            .pb_3()
+            .child(
+                div()
+                    .id("settings-back")
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(palette.card)
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.menu))
+                    .child("← Back")
+                    .on_click(cx.listener(|v, _e, w, cx| {
+                        v.stage = Stage::Editor;
+                        v.license_open = false;
+                        v.settings_reset_armed = false;
+                        v.stop_middle_autoscroll(cx);
+                        let fh = v.focus_handle.clone();
+                        w.focus(&fh, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Settings"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(palette.text_dim)
+                    .child("Esc returns to the editor"),
+            );
 
         // A readable inner column: on wide windows the rows would
         // otherwise stretch edge to edge and the toggle pills drift far
@@ -226,6 +259,9 @@ impl RootView {
             cx,
             |v, _w, cx| {
                 let cur = v.settings().spellcheck;
+                if cur && v.settings_popover == Some(SettingsPopover::Language) {
+                    v.settings_popover = None;
+                }
                 v.update_settings(cx, |s| s.spellcheck = !cur);
                 v.invalidate_spellcheck(cur);
                 cx.notify();
@@ -243,12 +279,60 @@ impl RootView {
         } else {
             settings.spell_language.clone()
         };
-        if settings.spellcheck {
-            let mut lang_items = div().flex().flex_col().gap(px(2.0));
-            let auto_selected = settings.spell_language.is_empty();
+        let spell_gate =
+            (!settings.spellcheck).then_some("Turn on Spell Check to configure checks");
+        let mut lang_items = div()
+            .id("lang-popover-list")
+            .track_scroll(&self.lang_list_scroll_handle)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .min_h_0()
+            .max_h(px(260.0))
+            .pr(px(2.0))
+            .overflow_scroll();
+        let auto_selected = settings.spell_language.is_empty();
+        lang_items = lang_items.child(
+            div()
+                .id("spell-lang-auto")
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(auto_selected, |d| {
+                    d.bg(palette.active_card).text_color(palette.accent)
+                })
+                .hover(|s| s.bg(palette.panel))
+                .child("Auto (Windows default)")
+                .when(auto_selected, |d| d.child("✓"))
+                .on_click(cx.listener(|v, _e, _w, cx| {
+                    v.settings_popover = None;
+                    v.update_settings(cx, |s| s.spell_language.clear());
+                    {
+                        let s = crate::ui::lock_shared(&v.shared);
+                        if let Some(spell) = &s.spell {
+                            spell.set_language(String::new());
+                        }
+                    }
+                    v.invalidate_spellcheck(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
+        for tag in avail_langs {
+            let selected = settings.spell_language == tag;
+            let tag_click = tag.clone();
             lang_items = lang_items.child(
                 div()
-                    .id("spell-lang-auto")
+                    .id(format!("spell-lang-{tag}"))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -257,19 +341,20 @@ impl RootView {
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(auto_selected, |d| {
+                    .when(selected, |d| {
                         d.bg(palette.active_card).text_color(palette.accent)
                     })
                     .hover(|s| s.bg(palette.panel))
-                    .child("Auto (Windows default)")
-                    .when(auto_selected, |d| d.child("✓"))
-                    .on_click(cx.listener(|v, _e, _w, cx| {
+                    .child(tag.clone())
+                    .when(selected, |d| d.child("✓"))
+                    .on_click(cx.listener(move |v, _e, _w, cx| {
                         v.settings_popover = None;
-                        v.update_settings(cx, |s| s.spell_language.clear());
+                        let chosen = tag_click.clone();
+                        v.update_settings(cx, |s| s.spell_language = chosen.clone());
                         {
                             let s = crate::ui::lock_shared(&v.shared);
                             if let Some(spell) = &s.spell {
-                                spell.set_language(String::new());
+                                spell.set_language(chosen);
                             }
                         }
                         v.invalidate_spellcheck(false);
@@ -277,60 +362,39 @@ impl RootView {
                         cx.notify();
                     })),
             );
-            for tag in avail_langs {
-                let selected = settings.spell_language == tag;
-                let tag_click = tag.clone();
-                lang_items = lang_items.child(
-                    div()
-                        .id(format!("spell-lang-{tag}"))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(selected, |d| {
-                            d.bg(palette.active_card).text_color(palette.accent)
-                        })
-                        .hover(|s| s.bg(palette.panel))
-                        .child(tag.clone())
-                        .when(selected, |d| d.child("✓"))
-                        .on_click(cx.listener(move |v, _e, _w, cx| {
-                            v.settings_popover = None;
-                            let chosen = tag_click.clone();
-                            v.update_settings(cx, |s| s.spell_language = chosen.clone());
-                            {
-                                let s = crate::ui::lock_shared(&v.shared);
-                                if let Some(spell) = &s.spell {
-                                    spell.set_language(chosen);
-                                }
-                            }
-                            v.invalidate_spellcheck(false);
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                );
-            }
-            let lang_popover = popover_panel(OverlayId::LanguagePopover, lang_items, palette, cx);
-            body = body.child(settings_popover_row(
-                PopoverRowSpec {
-                    id: "set-spell-language",
-                    label: "Dictionary language",
-                    value: lang_display,
-                    open: self.settings_popover == Some(SettingsPopover::Language),
-                    overlay: OverlayId::LanguagePopover,
-                    anchor_bounds: self.spell_language_row_bounds,
-                    popover: lang_popover,
-                    tooltips: settings.tooltips,
-                },
+        }
+        let lang_list_wrap = div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .w_full()
+            .max_h(px(260.0))
+            .child(lang_items)
+            .child(settings_vertical_scrollbar(
+                SettingsScrollbarTarget::LanguagePopover,
+                self.lang_list_scroll_handle.clone(),
+                self.settings_scrollbar_hover == Some(SettingsScrollbarTarget::LanguagePopover),
+                self.settings_scrollbar_drag
+                    .is_some_and(|d| d.target == SettingsScrollbarTarget::LanguagePopover),
                 palette,
                 cx,
             ));
-        }
-        let spell_gate =
-            (!settings.spellcheck).then_some("Turn on Spell Check to configure checks");
+        let lang_popover = popover_panel(OverlayId::LanguagePopover, lang_list_wrap, palette, cx);
+        body = body.child(settings_popover_row(
+            PopoverRowSpec {
+                id: "set-spell-language",
+                label: "Dictionary language",
+                value: lang_display,
+                open: self.settings_popover == Some(SettingsPopover::Language),
+                overlay: OverlayId::LanguagePopover,
+                anchor_bounds: self.spell_language_row_bounds,
+                popover: lang_popover,
+                tooltips: settings.tooltips,
+                disabled_reason: spell_gate,
+            },
+            palette,
+            cx,
+        ));
         let mut spell_sub = div()
             .flex()
             .flex_col()
@@ -791,18 +855,12 @@ impl RootView {
         };
         // One-shot on open: bring the selected family into view without
         // fighting the user's own scrolling afterwards.
-        if self.settings_popover == Some(SettingsPopover::Font) {
-            if !self.font_popover_scrolled {
-                if let Some(idx) = families.iter().position(|f| f == &settings.font_family) {
-                    self.font_list_scroll_handle.scroll_to_item(idx);
-                }
-                self.font_popover_scrolled = true;
+        if self.settings_popover == Some(SettingsPopover::Font) && !self.font_popover_scrolled {
+            if let Some(idx) = families.iter().position(|f| f == &settings.font_family) {
+                self.font_list_scroll_handle.scroll_to_item(idx);
             }
-        } else {
-            self.font_popover_scrolled = false;
+            self.font_popover_scrolled = true;
         }
-        let font_max_y = f32::from(self.font_list_scroll_handle.max_offset().y);
-        let font_offset_y = -f32::from(self.font_list_scroll_handle.offset().y);
         let mut font_list = div()
             .id("font-popover-list")
             .track_scroll(&self.font_list_scroll_handle)
@@ -812,7 +870,7 @@ impl RootView {
             .flex_col()
             .min_h_0()
             .max_h(px(280.0))
-            .when(font_max_y > 1.0, |d| d.pr(px(4.0)))
+            .pr(px(2.0))
             .overflow_scroll();
         for fam in families.iter() {
             let selected = fam == &settings.font_family;
@@ -853,71 +911,22 @@ impl RootView {
             }
             font_list = font_list.child(item);
         }
-        let mut font_list_wrap = div()
+        let font_list_wrap = div()
             .flex()
             .flex_row()
+            .items_stretch()
             .w_full()
             .max_h(px(280.0))
-            .child(font_list);
-        if font_max_y > 1.0 {
-            let viewport_h =
-                f32::from(self.font_list_scroll_handle.bounds().size.height).clamp(120.0, 280.0);
-            let total_h = viewport_h + font_max_y;
-            let thumb_h = ((viewport_h / total_h) * viewport_h).clamp(28.0, viewport_h);
-            let travel = (viewport_h - thumb_h).max(1.0);
-            let ratio = (font_offset_y / font_max_y).clamp(0.0, 1.0);
-            let thumb_top = ratio * travel;
-            let sb_entity = cx.entity();
-            let thumb_color = if self.font_list_scrollbar_dragging {
-                palette.accent
-            } else {
-                palette.text_dim.opacity(0.45)
-            };
-            font_list_wrap = font_list_wrap.child(
-                div()
-                    .id("font-popover-scrollbar")
-                    .relative()
-                    .flex_none()
-                    .w(px(10.0))
-                    .h(px(viewport_h))
-                    .my(px(2.0))
-                    .flex()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, e: &gpui::MouseDownEvent, _w, cx| {
-                            cx.stop_propagation();
-                            v.font_list_scrollbar_dragging = true;
-                            if let Some(bounds) = v.font_list_scrollbar_bounds {
-                                v.apply_font_list_scroll_from_y(e.position.y, bounds, cx);
-                            }
-                        }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(thumb_top))
-                            .left(px(3.0))
-                            .w(px(4.0))
-                            .h(px(thumb_h))
-                            .rounded_full()
-                            .bg(thumb_color),
-                    )
-                    .child(
-                        canvas(
-                            |bounds, _w, _cx| bounds,
-                            move |bounds, _, _w, cx| {
-                                sb_entity.update(cx, |v, _cx| {
-                                    v.font_list_scrollbar_bounds = Some(bounds);
-                                });
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            );
-        }
+            .child(font_list)
+            .child(settings_vertical_scrollbar(
+                SettingsScrollbarTarget::FontPopover,
+                self.font_list_scroll_handle.clone(),
+                self.settings_scrollbar_hover == Some(SettingsScrollbarTarget::FontPopover),
+                self.settings_scrollbar_drag
+                    .is_some_and(|d| d.target == SettingsScrollbarTarget::FontPopover),
+                palette,
+                cx,
+            ));
         let font_popover = popover_panel(OverlayId::FontPopover, font_list_wrap, palette, cx);
         body = body.child(settings_popover_row(
             PopoverRowSpec {
@@ -929,6 +938,7 @@ impl RootView {
                 anchor_bounds: self.font_family_row_bounds,
                 popover: font_popover,
                 tooltips: settings.tooltips,
+                disabled_reason: None,
             },
             palette,
             cx,
@@ -991,6 +1001,7 @@ impl RootView {
                 anchor_bounds: self.font_style_row_bounds,
                 popover: style_popover,
                 tooltips: settings.tooltips,
+                disabled_reason: None,
             },
             palette,
             cx,
@@ -1000,44 +1011,45 @@ impl RootView {
         // buttons (Shift+click for ±4 pt), and quick presets.
         body = body.child(sub_label("Size"));
         let size = settings.font_size;
-        let step = |id: &'static str,
-                    label: &'static str,
-                    delta: f32,
-                    cx: &mut Context<RootView>| {
-            div()
-                .id(id)
-                .flex_none()
-                .w(px(28.0))
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .bg(palette.card)
-                .border_1()
-                .border_color(palette.border)
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.menu))
-                .when(tooltips_detailed, |d| {
-                    d.tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip(
-                            "Click for ±1 pt · Shift+click for ±4 pt",
-                            palette,
-                            cx,
-                        )
+        let step =
+            |id: &'static str, label: &'static str, delta: f32, cx: &mut Context<RootView>| {
+                div()
+                    .id(id)
+                    .flex_none()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(palette.card)
+                    .border_1()
+                    .border_color(palette.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.menu))
+                    .when(tooltips_detailed, |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip(
+                                "Click for ±1 pt · Shift+click for ±4 pt",
+                                palette,
+                                cx,
+                            )
+                        })
                     })
-                })
-                .child(label)
-                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                    let cur = v.settings().font_size;
-                    let mult = if e.modifiers().shift { 4.0 } else { 1.0 };
-                    v.update_settings(cx, |s| s.font_size = (cur + delta * mult).clamp(6.0, 72.0));
-                    v.reset_scroll_row_skip();
-                    v.clamp_scroll(Some(w), cx);
-                    cx.notify();
-                }))
-        };
-        let slider_ratio = ((size - 8.0) / (72.0 - 8.0)).clamp(0.0, 1.0);
+                    .child(label)
+                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                        let cur = v.settings().font_size;
+                        let mult = if e.modifiers().shift { 4.0 } else { 1.0 };
+                        v.update_settings(cx, |s| {
+                            s.font_size = (cur + delta * mult).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+                        });
+                        v.reset_scroll_row_skip();
+                        v.clamp_scroll(Some(w), cx);
+                        cx.notify();
+                    }))
+            };
+        let slider_ratio =
+            ((size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN)).clamp(0.0, 1.0);
         let slider_entity = cx.entity();
         let slider_track = div()
             .id("font-size-slider")
@@ -1216,14 +1228,12 @@ impl RootView {
                 cx.notify();
             },
         ));
-        if settings.theme_style == ThemeStyle::System {
-            body = body.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(palette.text_dim)
-                    .child("Follows Windows 11 Notepad surfaces and your Windows accent color. OLED is unavailable in System mode."),
-            );
-        }
+        body = body.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_dim)
+                .child(settings.theme_style.description()),
+        );
         body = body.child(sub_label("Theme"));
         let oled_disabled = !settings.theme_style.supports_oled();
         let theme_buttons: Vec<(&str, &str, bool, Option<&str>)> = ThemeKind::all()
@@ -1478,31 +1488,76 @@ impl RootView {
             );
         body = body.child(about_card);
 
-        col = col.child(
+        col.child(
             div()
-                .id("settings-scroll")
-                .track_scroll(&self.settings_scroll_handle)
+                .flex()
+                .flex_row()
+                .items_stretch()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
-                .overflow_scroll()
-                .on_scroll(cx.listener(|v, _e: &gpui::ScrollEvent, _w, cx| {
-                    // A popover anchored to a row goes stale the moment the
-                    // list moves under it.
-                    if v.settings_popover.is_some() {
-                        v.settings_popover = None;
-                        cx.notify();
-                    }
-                }))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .justify_center()
-                        .w_full()
-                        .child(body),
-                ),
-        );
-        col
+                        .id("settings-scroll")
+                        .track_scroll(&self.settings_scroll_handle)
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
+                                if v.middle_autoscroll.is_some() {
+                                    v.stop_middle_autoscroll(cx);
+                                } else if v.overlay_out_close.is_some_and(|(_, btn, pos)| {
+                                    btn == MouseButton::Middle && pos == e.position
+                                }) {
+                                    // This middle-press just dismissed an open popover in
+                                    // Capture phase; consume it without starting autoscroll.
+                                    v.overlay_out_close = None;
+                                } else if v.settings_popover.is_none()
+                                    && !v.license_open
+                                    && f32::from(v.settings_scroll_handle.max_offset().y) > 1.0
+                                {
+                                    v.start_middle_autoscroll(
+                                        AutoscrollTarget::Settings,
+                                        e.position,
+                                        w,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_scroll(cx.listener(|v, _e: &gpui::ScrollEvent, _w, cx| {
+                            // A popover anchored to a row goes stale the moment the
+                            // list moves under it.
+                            if v.settings_popover.is_some() {
+                                v.settings_popover = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div().flex().flex_col().w_full().child(header).child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_center()
+                                    .w_full()
+                                    .child(body),
+                            ),
+                        ),
+                )
+                .child(settings_vertical_scrollbar(
+                    SettingsScrollbarTarget::SettingsPage,
+                    self.settings_scroll_handle.clone(),
+                    self.settings_scrollbar_hover == Some(SettingsScrollbarTarget::SettingsPage),
+                    self.settings_scrollbar_drag
+                        .is_some_and(|d| d.target == SettingsScrollbarTarget::SettingsPage),
+                    palette,
+                    cx,
+                )),
+        )
     }
 }
 
