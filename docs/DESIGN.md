@@ -14,14 +14,55 @@ boundaries, and Windows integration details.
   fails the save cleanly. Accepted in exchange for crash safety (a
   failed save never leaves a half-written file) and exact encoding/EOL
   preservation.
-- **Session snapshots skip clean file-backed tabs.**
-  After a ~600 ms idle debounce, dirty and untitled buffers that changed
-  since their last write are written to slot files under
-  `%APPDATA%\Scintilla\session/`. Clean file-backed tabs manifest with
-  no slot and restore from disk (an empty placeholder keeps slot
-  alignment, and stale slot files are ignored). Large unsaved buffers
-  throttle snapshot frequency to at most once per second per 4 MiB, and
-  never more than a minute apart.
+- **Session snapshots are copy-on-write, generation-guarded, and skip
+  clean file-backed tabs.**
+  After a ~600 ms idle debounce (capped by a 5 s maximum continuous-edit
+  wait so nonstop typing cannot starve autosave), dirty and untitled
+  buffers write to fresh unique `slot-*.txt` files under
+  `%APPDATA%\Scintilla\session/` while unchanged buffers reuse their
+  existing slot via `Rope::is_instance`. `manifest.json` commits
+  atomically before unreferenced slots are pruned; clean file-backed
+  tabs manifest with no slot and restore from disk. Large unsaved
+  buffers throttle snapshot frequency to at most once per second per
+  4 MiB (capped at 60 s), and failed background saves stay dirty and
+  retry after 5 s. Monotonic save generations prevent stale in-flight
+  writes from resurrecting closed work: `clear_session` holds the slot
+  lock through deletion, advances the generation, and deletes
+  `manifest.json` first. Discarding unsaved changes ("Don't save" on a
+  tab or non-last window) synchronously commits a newer generation
+  excluding the discarded content before closing, keeping the tab or
+  window open with an error banner if that write fails; closing a clean
+  tab or clean non-last window never blocks on disk failure and instead
+  hands the error and retry timer to a surviving window.
+- **Session restore protects unreadable slots from pruning.**
+  Only `ErrorKind::NotFound` on `manifest.json` is treated as "no
+  session". Transient read or decode failures on `manifest.json` or any
+  referenced slot retry briefly, copy `session/` to a backup directory
+  before any subsequent save can prune it, and surface a startup warning
+  banner. Any file that still fails to copy is recorded in
+  `protected-slots.json` and skipped during pruning and `clear_session`
+  until backed up or restored; if `protected-slots.json` itself cannot
+  be read or written, pruning is skipped (and pending-protected updates
+  refuse to overwrite `manifest.json`) rather than silently dropping
+  files.
+- **Large-file fast paths avoid redundant copies and OOM aborts.**
+  UTF-8 files `>= 16 MiB` decode in parallel 1 MiB chunks (`src/codec.rs`).
+  Deletes and undo snapshots lean on `ropey` structural sharing rather
+  than flat `String` copies. Copying keeps a zero-copy `Rope` in
+  `internal_clipboard` keyed by Win32 `GetClipboardSequenceNumber` so
+  in-app pastes bypass OS clipboard round-trips; selections `>= 64 MiB`
+  check for ~3× free memory before marshaling `CF_UNICODETEXT` and fall
+  back to in-app-only paste with a banner instead of risking an OOM
+  abort.
+- **Cross-window tab transfer moves live state in-process.**
+  Detaching a tab into a new window or dropping it onto another Scintilla
+  window transfers the live `Tab` zero-copy inside the single GPUI
+  process — preserving buffer, undo stack, cursor, scroll, and dirty
+  state without touching disk. Transfers are refused while a save modal,
+  conflict prompt, or async save job is active on that tab. Closing the
+  last tab closes a secondary window, while closing the last tab in the
+  final remaining window opens a fresh Untitled tab (matching Windows 11
+  Notepad).
 - **Very long lines are displayed in pieces.**
   Lines over 8,192 characters are split across multiple visual rows even
   with word wrap off because shaping cost scales with line length. The
@@ -29,8 +70,9 @@ boundaries, and Windows integration details.
 - **Opening files preserves the session without duplicates.**
   Launching with file arguments restores the remembered session first;
   pristine empty untitled tabs are dropped when file windows open
-  (untitled tabs with text are kept). A file already open in any window
-  activates that tab instead of opening a second copy.
+  (untitled tabs with text are kept, and any startup session-restore
+  warning is carried over to a surviving window). A file already open in
+  any window activates that tab instead of opening a second copy.
 - **`.LOG` timestamp append follows classic Notepad.**
   When a file's first line is exactly `.LOG`, opening it appends a
   timestamp line. Session restore reloads the baseline without appending
@@ -48,6 +90,13 @@ boundaries, and Windows integration details.
   Typing coalesces by word; an auto-correction at a word boundary joins
   that word's undo step so one `Ctrl+Z` reverts the correction and word
   together.
+- **Settings and popover scrollbars use Capture-phase pointer listeners.**
+  The shared `canvas` vertical scrollbar (`src/ui/settings/scrollbar.rs`)
+  reads `ScrollHandle` bounds and max offset during paint for frame-1
+  accuracy and routes active drags through `Window::on_mouse_event` at
+  `DispatchPhase::Capture`, because GPUI's `div().on_mouse_move` is
+  bubble+hovered-gated and drops drags inside `.occlude()` popovers or
+  past the window's right edge.
 - **Printing uses Win32 GDI.**
   Print layout wraps on grapheme clusters using the printer's own text
   extents; glyph shaping is handled by the printer driver (color emoji
@@ -82,23 +131,33 @@ window:
   snapping, grouped undo, previews, word count, and long-line display
   splitting.
 - `src/file_io.rs` — load/save fidelity and atomic saves; `src/codec.rs`
-  — streaming decode/encode; `src/memory.rs` — available-memory check
-  (1.25× file size + 256 MiB reserve for files ≥ 64 MiB).
-- `src/session.rs` — settings, recents, and the session cache;
+  — streaming decode/encode plus parallel chunked UTF-8 decode
+  (`>= 16 MiB`); `src/memory.rs` — available-memory check (1.25× file
+  size + 256 MiB reserve for files `>= 64 MiB`).
+- `src/session.rs` — settings (including per-section resets and
+  `TooltipMode`), recents, and the copy-on-write session store
+  (generation guards, backup recovery, and `protected-slots.json`);
   `src/search.rs` — find/replace; `src/spellcheck.rs` — Windows COM
   `ISpellChecker` worker, multi-language support, local writing checks,
   and word-boundary auto-correct; `src/ipc.rs` — named-pipe framing and
   transport; `src/cancel.rs` — cancellation flags for background jobs.
 - `src/printing/` — pure print layout plus the isolated Win32
-  dialog/GDI worker (`win32.rs` isolates the `unsafe` code).
+  dialog/GDI worker (`win32.rs` isolates printing's `unsafe` code).
 - `src/theme.rs` — Scintilla, Lagoon, and System palettes across Light,
   Dark, OLED, and System modes, including live Win32 registry accent
   reads for the Windows 11 Notepad System palette.
-- `src/ui/` — window and file orchestration (`root_view/`), editor
-  element and IME (`editor/`), text fields (`text_field/`), settings
-  stage (`settings/`), tooltips (`tooltip.rs`), font enumeration
-  (`fonts.rs`), and rendering (`render/`: chrome, tabs, menus, overlays,
-  pointer, actions). Bundled typefaces live in `assets/fonts/`.
+- `src/ui/` — window, session-tick, tab transfer, and file orchestration
+  (`root_view/`: `tabs_io.rs`, `session_tick.rs`, `window_open.rs`,
+  `scroll.rs`, `find_goto.rs`, `printing.rs`), editor element and IME
+  (`editor/`), text fields (`text_field/`), settings stage (`settings/`:
+  `mod.rs`, `widgets.rs`, `scrollbar.rs`, `license.rs`), tooltips
+  (`tooltip.rs`), font enumeration (`fonts.rs`), and rendering
+  (`render/`: chrome, tabs, menus, overlays, pointer, actions). Bundled
+  typefaces live in `assets/fonts/`.
+- `docs/spec/` — TLA+ formal specification of the session state machine
+  (`SessionModel.tla` plus `check1.cfg`–`check3.cfg`), model-checked
+  under TLC for discarded-tab non-resurrection, unsaved-disk-text
+  preservation, and eventual save across crashes and I/O failures.
 
 ## Dependencies & licensing
 
