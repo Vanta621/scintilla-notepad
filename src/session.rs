@@ -901,7 +901,11 @@ impl SessionStore {
     }
 
     pub fn clear_session(&self) -> io::Result<()> {
-        lock_recovering(&self.written_slots).clear();
+        let mut written = lock_recovering(&self.written_slots);
+        let generation = self.claim_save_generation();
+        self.last_save_generation
+            .store(generation, Ordering::SeqCst);
+        written.clear();
         let dir = self.session_dir();
         if dir.exists() {
             for entry in fs::read_dir(&dir)? {
@@ -1446,5 +1450,36 @@ mod tests {
         assert_eq!(m.windows.len(), 1);
         assert_eq!(m.windows[0].tabs.len(), 1);
         assert!(m.windows[0].tabs[0].path.is_none());
+    }
+
+    #[test]
+    fn clear_session_blocks_older_in_flight_save_generation() {
+        let dir = temp_config("clear-blocks-stale-save");
+        let store = SessionStore::new(dir.clone());
+        let manifest = fresh_manifest();
+        let buffers = vec![Rope::from("closed tab text")];
+
+        // Simulate a background snapshot claiming a generation right before
+        // the user closes the last tab and calls clear_session().
+        let stale_gen = store.claim_save_generation();
+        store.clear_session().expect("clear_session");
+
+        // The older queued snapshot now finishes: it must be skipped so the
+        // cleared session stays empty.
+        store
+            .save_session_generation(stale_gen, &manifest, &buffers)
+            .expect("stale save returns Ok(())");
+        assert!(
+            store.load_session().is_none(),
+            "an older in-flight save must not resurrect a cleared session"
+        );
+
+        // A genuinely newer save after clear_session still works.
+        let newer_gen = store.claim_save_generation();
+        store
+            .save_session_generation(newer_gen, &manifest, &buffers)
+            .expect("newer save succeeds");
+        assert!(store.load_session().is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
