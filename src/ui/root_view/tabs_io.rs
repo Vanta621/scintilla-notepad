@@ -118,20 +118,24 @@ impl RootView {
     }
 
     /// Close this window after its last tab was explicitly closed (Windows 11
-    /// Notepad behaviour). When it is the last open window, clear the saved
-    /// session so the explicitly closed tab does not resurrect on next launch;
-    /// when other windows remain, mark one of them session-dirty so the
-    /// manifest drops this closed window.
+    /// Notepad behaviour). Synchronously persists a new session generation
+    /// excluding this window (or clears the session when it is the last window)
+    /// so an older in-flight autosave cannot resurrect the closed window.
     fn close_window_after_last_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Err(e) = self.save_session_excluding(true, &[], cx) {
+            self.banner = Some(Banner::Error(format!(
+                "Could not update session before closing: {e}"
+            )));
+            cx.notify();
+            return;
+        }
+        if !self.settings().remember_session && cx.windows().len() <= 1 {
+            let store = crate::ui::lock_shared(&self.shared).store.clone();
+            let _ = store.clear_session();
+        }
         self.session_dirty_at = None;
         self.session_first_dirty_at = None;
         self.force_close = true;
-        if cx.windows().len() <= 1 {
-            let store = crate::ui::lock_shared(&self.shared).store.clone();
-            let _ = store.clear_session();
-        } else {
-            self.mark_other_window_session_dirty(cx);
-        }
         if let Some(w) = window {
             w.remove_window();
         } else if let Some(handle) = self.window_handle {
@@ -153,10 +157,28 @@ impl RootView {
             .unwrap_or(false);
         if dirty {
             self.prompt_close_tabs(vec![id], window, cx);
-        } else if self.force_close_tab(id) {
-            self.close_window_after_last_tab(Some(window), cx);
+            return;
+        }
+        let empties_window = self.tabs.len() <= 1;
+        if let Err(e) = self.save_session_excluding(empties_window, &[id], cx) {
+            self.banner = Some(Banner::Error(format!(
+                "Could not update session before closing: {e}"
+            )));
+            cx.notify();
+            return;
+        }
+        if self.force_close_tab(id) {
+            if !self.settings().remember_session && cx.windows().len() <= 1 {
+                let store = crate::ui::lock_shared(&self.shared).store.clone();
+                let _ = store.clear_session();
+            }
+            self.session_dirty_at = None;
+            self.session_first_dirty_at = None;
+            self.force_close = true;
+            window.remove_window();
         } else {
-            self.mark_session_dirty();
+            self.session_dirty_at = None;
+            self.session_first_dirty_at = None;
             cx.notify();
         }
     }
@@ -370,6 +392,14 @@ impl RootView {
         cx.stop_propagation();
         match pending {
             SaveCompletion::CloseTabs(ids) => {
+                let empties_window = self.tabs.iter().all(|t| ids.contains(&t.id));
+                if let Err(e) = self.save_session_excluding(empties_window, &ids, cx) {
+                    self.banner = Some(Banner::Error(format!(
+                        "Could not update session before closing: {e}"
+                    )));
+                    cx.notify();
+                    return;
+                }
                 let mut emptied = false;
                 for id in &ids {
                     if self.force_close_tab(*id) {
@@ -377,21 +407,34 @@ impl RootView {
                     }
                 }
                 if emptied || self.tabs.is_empty() {
-                    self.close_window_after_last_tab(Some(window), cx);
+                    if !self.settings().remember_session && cx.windows().len() <= 1 {
+                        let store = crate::ui::lock_shared(&self.shared).store.clone();
+                        let _ = store.clear_session();
+                    }
+                    self.session_dirty_at = None;
+                    self.session_first_dirty_at = None;
+                    self.force_close = true;
+                    window.remove_window();
                 } else {
-                    self.mark_session_dirty();
+                    self.session_dirty_at = None;
+                    self.session_first_dirty_at = None;
                     cx.notify();
                 }
             }
             SaveCompletion::CloseWindow => {
-                self.session_dirty_at = None;
-                self.session_first_dirty_at = None;
-                if cx.windows().len() <= 1 {
+                if let Err(e) = self.save_session_excluding(true, &[], cx) {
+                    self.banner = Some(Banner::Error(format!(
+                        "Could not update session before closing: {e}"
+                    )));
+                    cx.notify();
+                    return;
+                }
+                if !self.settings().remember_session && cx.windows().len() <= 1 {
                     let s = crate::ui::lock_shared(&self.shared);
                     let _ = s.store.clear_session();
-                } else {
-                    self.mark_other_window_session_dirty(cx);
                 }
+                self.session_dirty_at = None;
+                self.session_first_dirty_at = None;
                 self.force_close = true;
                 window.remove_window();
             }

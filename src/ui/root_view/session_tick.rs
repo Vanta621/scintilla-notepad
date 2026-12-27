@@ -161,9 +161,35 @@ impl RootView {
     }
 
     pub fn window_snap(&self, start_index: usize, buffers: &mut Vec<Rope>) -> WindowSnap {
+        self.window_snap_excluding(start_index, &[], buffers)
+            .unwrap_or(WindowSnap {
+                tabs: Vec::new(),
+                active: 0,
+                sidebar_collapsed: self.sidebar_collapsed,
+                bounds: self.bounds_rect,
+                maximized: self.maximized,
+                zoom: self.zoom,
+            })
+    }
+
+    fn window_snap_excluding(
+        &self,
+        start_index: usize,
+        exclude_tab_ids: &[u64],
+        buffers: &mut Vec<Rope>,
+    ) -> Option<WindowSnap> {
         let mut tabs = Vec::new();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let snapshot_file = Self::snapshot_file_for_tab(tab, start_index + i);
+        let mut next_active = 0usize;
+        let active_id = self.active_tab().map(|t| t.id);
+        for tab in &self.tabs {
+            if exclude_tab_ids.contains(&tab.id) {
+                continue;
+            }
+            let idx = tabs.len();
+            if Some(tab.id) == active_id {
+                next_active = idx;
+            }
+            let snapshot_file = Self::snapshot_file_for_tab(tab, start_index + idx);
             // Placeholder keeps flattened buffer alignment for the
             // slots of later tabs when this tab has no slot file.
             buffers.push(if snapshot_file.is_some() {
@@ -180,20 +206,46 @@ impl RootView {
                 scroll_line: tab.scroll_line,
             });
         }
-        WindowSnap {
+        if tabs.is_empty() {
+            return None;
+        }
+        Some(WindowSnap {
+            active: next_active.min(tabs.len() - 1),
             tabs,
-            active: self.active,
             sidebar_collapsed: self.sidebar_collapsed,
             bounds: self.bounds_rect,
             maximized: self.maximized,
             zoom: self.zoom,
-        }
+        })
     }
 
     pub fn save_session_all(&self, cx: &mut Context<Self>) -> std::io::Result<()> {
         let (manifest, buffers) = self.build_session_snapshot(cx);
         let store = crate::ui::lock_shared(&self.shared).store.clone();
         store.save_session(&manifest, &buffers)
+    }
+
+    /// Synchronously persist a new session generation excluding `exclude_self`
+    /// (for a closing window) and/or `exclude_tab_ids` (for discarded tabs).
+    /// Advances `last_save_generation` under the store lock so any older
+    /// in-flight background autosave cannot resurrect the discarded content.
+    pub(super) fn save_session_excluding(
+        &self,
+        exclude_self: bool,
+        exclude_tab_ids: &[u64],
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        if !self.settings().remember_session {
+            return Ok(());
+        }
+        let (manifest, buffers) =
+            self.build_session_snapshot_excluding(exclude_self, exclude_tab_ids, cx);
+        let store = crate::ui::lock_shared(&self.shared).store.clone();
+        if manifest.windows.is_empty() {
+            store.clear_session()
+        } else {
+            store.save_session(&manifest, &buffers)
+        }
     }
 
     pub(crate) fn save_session_all_async(&self, cx: &mut Context<Self>) {
@@ -237,7 +289,19 @@ impl RootView {
         .detach();
     }
 
-    fn build_session_snapshot(&self, cx: &mut Context<Self>) -> (SessionManifest, Vec<Rope>) {
+    pub(super) fn build_session_snapshot(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (SessionManifest, Vec<Rope>) {
+        self.build_session_snapshot_excluding(false, &[], cx)
+    }
+
+    fn build_session_snapshot_excluding(
+        &self,
+        exclude_self: bool,
+        exclude_tab_ids: &[u64],
+        cx: &mut Context<Self>,
+    ) -> (SessionManifest, Vec<Rope>) {
         let mut buffers: Vec<Rope> = Vec::new();
         let mut windows = Vec::new();
         let mut start = 0usize;
@@ -252,15 +316,25 @@ impl RootView {
                 continue;
             };
             let snap = if entity.entity_id() == my_id {
-                self.window_snap(start, &mut buffers)
+                if exclude_self {
+                    continue;
+                }
+                self.window_snap_excluding(start, exclude_tab_ids, &mut buffers)
             } else {
-                entity.read(cx).window_snap(start, &mut buffers)
+                entity
+                    .read(cx)
+                    .window_snap_excluding(start, &[], &mut buffers)
             };
-            start += snap.tabs.len();
-            windows.push(snap);
+            if let Some(snap) = snap {
+                start += snap.tabs.len();
+                windows.push(snap);
+            }
         }
-        if windows.is_empty() {
-            windows.push(self.window_snap(0, &mut buffers));
+        if windows.is_empty()
+            && !exclude_self
+            && let Some(snap) = self.window_snap_excluding(0, exclude_tab_ids, &mut buffers)
+        {
+            windows.push(snap);
         }
         (SessionManifest { windows }, buffers)
     }
@@ -907,9 +981,15 @@ impl RootView {
                 true
             }
             CloseAction::CloseWithoutSessionWrite => {
+                if let Err(e) = self.save_session_excluding(true, &[], cx) {
+                    self.banner = Some(super::Banner::Error(format!(
+                        "Could not update session before closing: {e}"
+                    )));
+                    cx.notify();
+                    return false;
+                }
                 self.session_dirty_at = None;
                 self.session_first_dirty_at = None;
-                self.mark_other_window_session_dirty(cx);
                 true
             }
             CloseAction::PromptSave => {

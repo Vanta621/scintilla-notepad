@@ -785,6 +785,15 @@ fn autosave_max_wait_and_retry_backoff_schedule_correctly() {
 #[gpui::test]
 fn closing_secondary_window_marks_remaining_window_session_dirty(cx: &mut gpui::TestAppContext) {
     let (root_a, vcx_a) = setup_root_view_with_text(cx, "window A".to_owned());
+    let cfg_dir =
+        std::env::temp_dir().join(format!("scintilla-close-sec-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    vcx_a.update(|_w, cx| {
+        let shared = root_a.read(cx).shared.clone();
+        let mut s = crate::ui::lock_shared(&shared);
+        s.store = crate::session::SessionStore::new(cfg_dir.clone());
+        s.roots.push(root_a.downgrade());
+    });
     let moved_id = vcx_a.update(|_w, cx| {
         root_a.update(cx, |view, cx| {
             view.new_tab(cx);
@@ -809,14 +818,8 @@ fn closing_secondary_window_marks_remaining_window_session_dirty(cx: &mut gpui::
             .expect("window B")
     });
 
-    // Clear dirty on Window B, then close clean Window A: Window B must become
-    // session-dirty so the manifest is rewritten without Window A.
-    vcx_a.cx.update(|cx| {
-        root_b.update(cx, |view, _cx| {
-            view.session_dirty_at = None;
-            view.session_first_dirty_at = None;
-        });
-    });
+    // Closing clean Window A must synchronously rewrite the session manifest
+    // without Window A so a crash cannot resurrect it.
     let should_close = vcx_a.update(|window, cx| {
         root_a.update(cx, |view, cx| {
             // Make Window A clean so CloseWithoutSessionWrite runs.
@@ -827,10 +830,174 @@ fn closing_secondary_window_marks_remaining_window_session_dirty(cx: &mut gpui::
         })
     });
     assert!(should_close);
-    assert!(
-        vcx_a
-            .cx
-            .read_entity(&root_b, |v, _| v.session_dirty_at.is_some()),
-        "closing a secondary window must mark a remaining window session-dirty"
+    let store = vcx_a.cx.read_entity(&root_b, |v, _| {
+        crate::ui::lock_shared(&v.shared).store.clone()
+    });
+    let (manifest, _bufs) = store
+        .load_session()
+        .expect("session manifest must persist remaining Window B");
+    assert_eq!(
+        manifest.windows.len(),
+        1,
+        "manifest must contain only the remaining window B"
     );
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[gpui::test]
+fn discard_race_older_inflight_save_cannot_resurrect_discarded_tab_or_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    // --- Case 1: Single-tab "Don't save" with an older autosave in flight ---
+    let (root, vcx) = setup_root_view_with_text(cx, "keep me".to_owned());
+    let cfg_dir = std::env::temp_dir().join(format!(
+        "scintilla-discard-race-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    vcx.update(|_w, cx| {
+        let shared = root.read(cx).shared.clone();
+        let mut s = crate::ui::lock_shared(&shared);
+        s.store = crate::session::SessionStore::new(cfg_dir.clone());
+        s.roots.push(root.downgrade());
+    });
+    let tab_b_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("tab B");
+            tab.buffer.insert_text("discard me");
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+
+    // Simulate an older background autosave already claimed with [Tab A, Tab B].
+    let (store, old_gen, old_manifest, old_buffers) = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            let store = crate::ui::lock_shared(&view.shared).store.clone();
+            let (m, b) = view.build_session_snapshot(cx);
+            let g = store.claim_save_generation();
+            (store, g, m, b)
+        })
+    });
+
+    // User clicks "Don't save" on Tab B.
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.pending_confirm = Some(SaveCompletion::CloseTabs(vec![tab_b_id]));
+            view.confirm_dont_save(window, cx);
+        });
+    });
+
+    // The older autosave now finishes late.
+    store
+        .save_session_generation(old_gen, &old_manifest, &old_buffers)
+        .expect("stale save call returns Ok without overwriting");
+
+    // Simulate restart: load_session must NOT contain "discard me".
+    let (restored_manifest, restored_bufs) = store
+        .load_session()
+        .expect("session must exist with remaining tab A");
+    assert_eq!(restored_manifest.windows.len(), 1);
+    assert_eq!(restored_manifest.windows[0].tabs.len(), 1);
+    assert_eq!(restored_bufs[0].to_string(), "keep me");
+
+    // --- Case 2: Non-last window close ("Don't save") with an older autosave in flight ---
+    let tab_win2_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("tab for window 2");
+            tab.buffer.insert_text("discard window 2");
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+    assert!(vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.detach_tab_to_new_window(tab_win2_id, None, cx)
+        })
+    }));
+    vcx.cx.run_until_parked();
+
+    let root_2 = vcx.cx.update(|cx| {
+        let roots = crate::ui::lock_shared(&root.read(cx).shared).roots.clone();
+        roots
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .find(|e| e.entity_id() != root.entity_id())
+            .expect("second window")
+    });
+    let win_2_handle = vcx
+        .cx
+        .read_entity(&root_2, |v, _| v.window_handle)
+        .expect("win 2 handle");
+
+    // Claim an older autosave containing BOTH windows.
+    let (old_gen_2, old_manifest_2, old_buffers_2) = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            let (m, b) = view.build_session_snapshot(cx);
+            let g = store.claim_save_generation();
+            (g, m, b)
+        })
+    });
+
+    // User closes Window 2 with "Don't save".
+    vcx.cx.update(|cx| {
+        let _ = win_2_handle.update(cx, |view, window, cx| {
+            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            view.confirm_dont_save(window, cx);
+        });
+    });
+
+    // Older autosave finishes late.
+    store
+        .save_session_generation(old_gen_2, &old_manifest_2, &old_buffers_2)
+        .expect("stale save call returns Ok without overwriting");
+
+    // Simulate restart: only Window 1 ("keep me") must survive.
+    let (restored_manifest_2, restored_bufs_2) = store
+        .load_session()
+        .expect("session must exist with remaining window 1");
+    assert_eq!(restored_manifest_2.windows.len(), 1);
+    assert_eq!(restored_manifest_2.windows[0].tabs.len(), 1);
+    assert_eq!(restored_bufs_2[0].to_string(), "keep me");
+
+    // --- Case 3: Write failure during discard keeps the tab open and shows error ---
+    let blocked_tab_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("blocked tab");
+            tab.buffer.insert_text("must stay open on failure");
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+    // Replace manifest.json with a directory so write_json_atomic fails deterministically.
+    let manifest_path = store.manifest_path();
+    let _ = std::fs::remove_file(&manifest_path);
+    std::fs::create_dir_all(&manifest_path).expect("block manifest path with dir");
+
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.pending_confirm = Some(SaveCompletion::CloseTabs(vec![blocked_tab_id]));
+            view.confirm_dont_save(window, cx);
+        });
+    });
+
+    let (tab_count, has_error_banner) = vcx.read_entity(&root, |v, _| {
+        (
+            v.tabs.len(),
+            matches!(v.banner, Some(Banner::Error(ref msg)) if msg.contains("Could not update session")),
+        )
+    });
+    assert_eq!(
+        tab_count, 2,
+        "tab must stay open when synchronous session update fails"
+    );
+    assert!(
+        has_error_banner,
+        "error banner must be shown when synchronous session update fails"
+    );
+    let _ = std::fs::remove_dir_all(&manifest_path);
+    let _ = std::fs::remove_dir_all(&cfg_dir);
 }
