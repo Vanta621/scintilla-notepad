@@ -46,13 +46,15 @@ impl RootView {
             .cursor_pointer()
             .text_size(px(13.0))
             .hover(|s| s.bg(palette.card))
-            .tooltip(move |_w, cx| {
-                let (tip_name, key) = match kind {
-                    MenuKind::File => ("File menu", "Alt+F"),
-                    MenuKind::Edit => ("Edit menu", "Alt+E"),
-                    MenuKind::View => ("View menu", "Alt+V"),
-                };
-                crate::ui::tooltip::tip_key(tip_name, key, palette, cx)
+            .when(self.settings().tooltips.shows_detailed(), |d| {
+                d.tooltip(move |_w, cx| {
+                    let (tip_name, key) = match kind {
+                        MenuKind::File => ("File menu", "Alt+F"),
+                        MenuKind::Edit => ("Edit menu", "Alt+E"),
+                        MenuKind::View => ("View menu", "Alt+V"),
+                    };
+                    crate::ui::tooltip::tip_key(tip_name, key, palette, cx)
+                })
             })
             .on_mouse_move(cx.listener(move |v, _e, _w, cx| {
                 if v.open_menu.is_some() && v.open_menu != Some(kind) {

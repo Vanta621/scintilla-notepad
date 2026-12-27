@@ -40,6 +40,7 @@ pub(super) fn popover_panel(
             // own scroll listener after its interactive one, so stopping on
             // the list would also stop the list from scrolling.
             cx.stop_propagation();
+            cx.notify();
         }))
         .child(content)
 }
@@ -57,6 +58,7 @@ pub(super) struct PopoverRowSpec {
     /// origin.
     pub(super) anchor_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub(super) popover: Div,
+    pub(super) tooltips: crate::session::TooltipMode,
 }
 
 pub(super) fn settings_popover_row(
@@ -72,6 +74,7 @@ pub(super) fn settings_popover_row(
         overlay,
         anchor_bounds,
         popover,
+        tooltips,
     } = spec;
     let mut row = div()
         .id(id)
@@ -91,7 +94,9 @@ pub(super) fn settings_popover_row(
             s.bg(palette.panel)
                 .border_color(palette.accent.opacity(0.65))
         })
-        .tooltip(move |_w, cx| crate::ui::tooltip::tip("Click to choose", palette, cx))
+        .when(tooltips.shows_detailed(), |d| {
+            d.tooltip(move |_w, cx| crate::ui::tooltip::tip("Click to choose", palette, cx))
+        })
         .on_click(cx.listener(move |v, e, _w, cx| {
             if v.overlay_click_consumed(overlay, e) {
                 cx.notify();
@@ -173,7 +178,17 @@ pub(super) fn toggle_row(
     cx: &mut Context<RootView>,
     f: impl Fn(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
 ) -> Stateful<Div> {
-    toggle_row_with_disabled(id, label, desc, value, None, palette, cx, f)
+    toggle_row_with_disabled(
+        id,
+        label,
+        desc,
+        value,
+        None,
+        crate::session::TooltipMode::Off,
+        palette,
+        cx,
+        f,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -183,6 +198,7 @@ pub(super) fn toggle_row_with_disabled(
     desc: &str,
     value: bool,
     disabled_reason: Option<&'static str>,
+    tooltips: crate::session::TooltipMode,
     palette: Palette,
     cx: &mut Context<RootView>,
     f: impl Fn(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
@@ -197,9 +213,10 @@ pub(super) fn toggle_row_with_disabled(
         .py_1()
         .rounded_md();
     if let Some(reason) = disabled_reason {
-        row = row
-            .opacity(0.42)
-            .tooltip(move |_w, cx| crate::ui::tooltip::tip(reason, palette, cx));
+        let show_tip = tooltips.shows_standard();
+        row = row.opacity(0.42).when(show_tip, |d| {
+            d.tooltip(move |_w, cx| crate::ui::tooltip::tip(reason, palette, cx))
+        });
     } else {
         row = row
             .cursor_pointer()
@@ -257,12 +274,20 @@ pub(super) fn segmented_row(
         .iter()
         .map(|&(id, label, selected)| (id, label, selected, None))
         .collect();
-    segmented_row_with_disabled(group_id, &items, palette, cx, f)
+    segmented_row_with_disabled(
+        group_id,
+        &items,
+        crate::session::TooltipMode::Off,
+        palette,
+        cx,
+        f,
+    )
 }
 
 pub(super) fn segmented_row_with_disabled(
     group_id: &str,
     options: &[(&'static str, &str, bool, Option<&'static str>)],
+    tooltips: crate::session::TooltipMode,
     palette: Palette,
     cx: &mut Context<RootView>,
     f: impl Fn(&mut RootView, &'static str, &mut Window, &mut Context<RootView>) + 'static,
@@ -284,11 +309,14 @@ pub(super) fn segmented_row_with_disabled(
             .text_size(px(12.0))
             .child(label.to_string());
         if let Some(reason) = disabled_reason {
+            let show_tip = tooltips.shows_standard();
             btn = btn
                 .bg(palette.card)
                 .border_color(palette.border.opacity(0.45))
                 .text_color(palette.text_dim.opacity(0.38))
-                .tooltip(move |_w, cx| crate::ui::tooltip::tip(reason, palette, cx));
+                .when(show_tip, |d| {
+                    d.tooltip(move |_w, cx| crate::ui::tooltip::tip(reason, palette, cx))
+                });
         } else {
             btn = btn.cursor_pointer();
             btn = if selected {

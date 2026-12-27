@@ -119,6 +119,13 @@ actions!(
     ]
 );
 
+/// Cross-window tab drag state tracked while a tab drag is in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveTabDrag {
+    pub source_window_id: gpui::WindowId,
+    pub tab_id: u64,
+}
+
 /// State shared by every window in the single owning process.
 pub struct Shared {
     pub store: SessionStore,
@@ -139,6 +146,9 @@ pub struct Shared {
     /// session whose pristine-empty windows were dropped on a
     /// cold-start file open.
     pub fallback_bounds: Option<(gpui::Bounds<gpui::Pixels>, bool)>,
+    /// Active tab drag initiated in one of our windows, cleared on drop,
+    /// cancel, or window deactivation.
+    pub active_tab_drag: Option<ActiveTabDrag>,
 }
 
 impl Shared {
@@ -165,6 +175,7 @@ impl Shared {
             fonts_loading: false,
             next_tab_id: 1,
             fallback_bounds: None,
+            active_tab_drag: None,
         }))
     }
 

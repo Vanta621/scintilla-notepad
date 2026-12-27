@@ -272,3 +272,90 @@ fn overflowing_top_tab_bar_reports_horizontal_scroll_range(cx: &mut gpui::TestAp
         "many top-bar tabs must overflow horizontally so the scroll chevrons activate, got max_x={max_x}"
     );
 }
+
+#[test]
+fn tooltip_mode_tiers_and_legacy_serde_default() {
+    use crate::session::{Settings, TooltipMode};
+
+    assert!(TooltipMode::Standard.shows_standard());
+    assert!(!TooltipMode::Standard.shows_detailed());
+    assert!(TooltipMode::Detailed.shows_standard());
+    assert!(TooltipMode::Detailed.shows_detailed());
+    assert!(!TooltipMode::Off.shows_standard());
+    assert!(!TooltipMode::Off.shows_detailed());
+
+    // Legacy settings.json without `tooltips` key must default cleanly to Standard.
+    let parsed: Settings = serde_json::from_str("{}").expect("deserialize empty settings");
+    assert_eq!(parsed.tooltips, TooltipMode::Standard);
+}
+
+#[test]
+fn per_section_and_full_settings_reset_are_isolated_and_idempotent() {
+    use crate::file_io::{Encoding, LineEnding};
+    use crate::session::{OpenMode, Settings, TooltipMode};
+    use crate::theme::{ThemeKind, ThemeStyle};
+
+    let mut s = Settings::default();
+    assert!(s.is_all_default());
+
+    // Mutate one field per section.
+    s.spellcheck = false;
+    s.remember_session = false;
+    s.open_mode = OpenMode::NewWindow;
+    s.default_encoding = Encoding::Utf16Le;
+    s.default_eol = LineEnding::Lf;
+    s.line_numbers = true;
+    s.top_tab_bar = false;
+    s.font_size = 22.0;
+    s.theme_style = ThemeStyle::Lagoon;
+    s.theme = ThemeKind::Oled;
+    s.tooltips = TooltipMode::Off;
+
+    assert!(!s.is_all_default());
+    assert!(!s.is_proofing_default());
+    assert!(!s.is_session_default());
+    assert!(!s.is_opening_default());
+    assert!(!s.is_new_tab_default());
+    assert!(!s.is_editing_default());
+    assert!(!s.is_layout_default());
+    assert!(!s.is_font_default());
+    assert!(!s.is_appearance_default());
+
+    // Resetting Font only resets Font, leaving Appearance and Editing intact.
+    s.reset_font();
+    assert!(s.is_font_default());
+    assert!(!s.is_appearance_default());
+    assert!(!s.is_editing_default());
+
+    // Resetting all remaining sections restores full default equality.
+    s.reset_proofing();
+    s.reset_session();
+    s.reset_opening();
+    s.reset_new_tab();
+    s.reset_editing();
+    s.reset_layout();
+    s.reset_appearance();
+    assert!(s.is_all_default());
+}
+
+#[gpui::test]
+fn font_family_popover_scroll_handle_overflows_for_scrollbar(cx: &mut gpui::TestAppContext) {
+    let (root, cx) = setup_root_view(cx);
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            crate::ui::lock_shared(&view.shared).font_families =
+                Some((0..40).map(|i| format!("Test Font {i:02}")).collect());
+            view.stage = Stage::Settings;
+            view.settings_popover = Some(SettingsPopover::Font);
+            view.tick(window, cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    let max_y = cx.read_entity(&root, |view, _cx| {
+        f32::from(view.font_list_scroll_handle.max_offset().y)
+    });
+    assert!(
+        max_y > 1.0,
+        "font popover with 40 families must report vertical overflow for its scrollbar, got max_y={max_y}"
+    );
+}

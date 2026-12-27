@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::file_io::{Encoding, LineEnding};
-use crate::session::OpenMode;
+use crate::session::{DEFAULT_SIDEBAR_WIDTH, OpenMode, Settings, TooltipMode};
 use crate::theme::{ThemeKind, ThemeStyle};
 
 use super::root_view::{OverlayId, RootView, SettingsPopover, Stage};
@@ -42,6 +42,75 @@ impl RootView {
             }
             d
         };
+        let tooltips_detailed = settings.tooltips.shows_detailed();
+        let section_header =
+            |reset_id: &'static str,
+             text: &'static str,
+             first: bool,
+             is_default: bool,
+             cx: &mut Context<RootView>,
+             on_reset: fn(&mut RootView, &mut gpui::Window, &mut Context<RootView>)| {
+                let mut row = div()
+                    .mb(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.text)
+                            .child(text),
+                    );
+                if !first {
+                    row = row
+                        .mt(px(16.0))
+                        .pt(px(14.0))
+                        .border_t_1()
+                        .border_color(palette.border.opacity(0.65));
+                } else {
+                    row = row.mt(px(4.0));
+                }
+                let mut reset_btn = div()
+                    .id(reset_id)
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Reset");
+                if is_default {
+                    reset_btn = reset_btn
+                        .border_color(palette.border.opacity(0.4))
+                        .text_color(palette.text_dim.opacity(0.35));
+                } else {
+                    reset_btn = reset_btn
+                        .bg(palette.card)
+                        .border_color(palette.border)
+                        .text_color(palette.text_dim)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(palette.active_card)
+                                .border_color(palette.accent.opacity(0.65))
+                                .text_color(palette.text)
+                        })
+                        .when(tooltips_detailed, |d| {
+                            let tip_text = format!("Reset {text} to defaults");
+                            d.tooltip(move |_w, cx| {
+                                crate::ui::tooltip::tip(tip_text.clone(), palette, cx)
+                            })
+                        })
+                        .on_click(cx.listener(move |v, _e, w, cx| {
+                            v.settings_reset_armed = false;
+                            on_reset(v, w, cx);
+                        }));
+                }
+                row.child(reset_btn)
+            };
         let sub_label = |text: &str| {
             div()
                 .mt(px(6.0))
@@ -87,6 +156,7 @@ impl RootView {
                         .on_click(cx.listener(|v, _e, w, cx| {
                             v.stage = Stage::Editor;
                             v.license_open = false;
+                            v.settings_reset_armed = false;
                             let fh = v.focus_handle.clone();
                             w.focus(&fh, cx);
                             cx.notify();
@@ -120,7 +190,25 @@ impl RootView {
             .pb(px(32.0));
 
         // Language & Proofing — decomposed into Spell Check and Auto-Correct.
-        body = body.child(section_title("Language & Proofing", true));
+        body = body.child(section_header(
+            "reset-proofing",
+            "Language & Proofing",
+            true,
+            settings.is_proofing_default(),
+            cx,
+            |v, _w, cx| {
+                v.settings_popover = None;
+                v.update_settings(cx, Settings::reset_proofing);
+                {
+                    let s = crate::ui::lock_shared(&v.shared);
+                    if let Some(spell) = &s.spell {
+                        spell.set_language(String::new());
+                    }
+                }
+                v.invalidate_spellcheck(false);
+                cx.notify();
+            },
+        ));
         body = body.child(
             div()
                 .text_size(px(11.0))
@@ -235,6 +323,7 @@ impl RootView {
                     overlay: OverlayId::LanguagePopover,
                     anchor_bounds: self.spell_language_row_bounds,
                     popover: lang_popover,
+                    tooltips: settings.tooltips,
                 },
                 palette,
                 cx,
@@ -255,6 +344,7 @@ impl RootView {
             "Automatically pause spell check in .rs, .json, .toml, .log, .ini, and other source files",
             settings.spell_skip_code_files,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -270,6 +360,7 @@ impl RootView {
             "Skip web links, email addresses, and Windows/Unix paths",
             settings.spell_ignore_urls_paths,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -285,6 +376,7 @@ impl RootView {
             "Skip snake_case, camelCase, PascalCase, hex literals, and words with digits",
             settings.spell_ignore_code_tokens,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -300,6 +392,7 @@ impl RootView {
             "Skip uppercase abbreviations such as GPUI, CRLF, and UTF",
             settings.spell_ignore_all_caps,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -315,6 +408,7 @@ impl RootView {
             "Underline consecutive duplicate words such as \"the the\" with one-click removal",
             settings.spell_check_repeated_words,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -330,6 +424,7 @@ impl RootView {
             "Detect accidental double capitals like \"THis\" or \"WIndows\"",
             settings.spell_check_double_caps,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -345,6 +440,7 @@ impl RootView {
             "Highlight lowercase words starting a new sentence after . ! or ?",
             settings.spell_check_sentence_caps,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -360,6 +456,7 @@ impl RootView {
             "Detect double spaces between words and stray spaces before , ; : ! ?",
             settings.spell_check_spacing,
             spell_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -381,6 +478,7 @@ impl RootView {
             "Fix mistyped words at word boundaries (Ctrl+Z undoes the fix together with the word)",
             settings.autocorrect,
             ac_master_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -412,6 +510,7 @@ impl RootView {
             "Automatically turn \"THis \" into \"This \" as you type",
             settings.autocorrect_double_caps,
             ac_sub_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -426,6 +525,7 @@ impl RootView {
             "Auto-capitalize \"i\" to \"I\" and lowercase words after . ! ?",
             settings.autocorrect_sentence_caps,
             ac_sub_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -440,6 +540,7 @@ impl RootView {
             "Automatically collapse \"the the \" to \"the \" on space",
             settings.autocorrect_repeated_words,
             ac_sub_gate,
+            settings.tooltips,
             palette,
             cx,
             |v, _w, cx| {
@@ -451,7 +552,21 @@ impl RootView {
         body = body.child(ac_sub);
 
         // Session & recent.
-        body = body.child(section_title("Session & recent files", false));
+        body = body.child(section_header(
+            "reset-session",
+            "Session & recent files",
+            false,
+            settings.is_session_default(),
+            cx,
+            |v, _w, cx| {
+                let was_remember = v.settings().remember_session;
+                v.update_settings(cx, Settings::reset_session);
+                if !was_remember && v.settings().remember_session {
+                    v.save_session_all_async(cx);
+                }
+                cx.notify();
+            },
+        ));
         body = body.child(toggle_row(
             "set-remember",
             "Remember open tabs and unsaved work",
@@ -486,7 +601,17 @@ impl RootView {
         ));
 
         // Opening files.
-        body = body.child(section_title("Opening files", false));
+        body = body.child(section_header(
+            "reset-opening",
+            "Opening files",
+            false,
+            settings.is_opening_default(),
+            cx,
+            |v, _w, cx| {
+                v.update_settings(cx, Settings::reset_opening);
+                cx.notify();
+            },
+        ));
         body = body.child(segmented_row(
             "open-mode",
             &[
@@ -515,7 +640,17 @@ impl RootView {
         ));
 
         // New tab defaults.
-        body = body.child(section_title("New tab defaults", false));
+        body = body.child(section_header(
+            "reset-new-tab",
+            "New tab defaults",
+            false,
+            settings.is_new_tab_default(),
+            cx,
+            |v, _w, cx| {
+                v.update_settings(cx, Settings::reset_new_tab);
+                cx.notify();
+            },
+        ));
         body = body.child(sub_label("Encoding"));
         let encoding_buttons: Vec<(&str, &str, bool)> = Encoding::all()
             .iter()
@@ -550,7 +685,19 @@ impl RootView {
         ));
 
         // Editing.
-        body = body.child(section_title("Editing", false));
+        body = body.child(section_header(
+            "reset-editing",
+            "Editing",
+            false,
+            settings.is_editing_default(),
+            cx,
+            |v, w, cx| {
+                v.update_settings(cx, Settings::reset_editing);
+                v.reset_scroll_row_skip();
+                v.clamp_scroll(Some(w), cx);
+                cx.notify();
+            },
+        ));
         body = body.child(toggle_row(
             "set-wrap",
             "Word wrap",
@@ -588,7 +735,19 @@ impl RootView {
         ));
 
         // Layout.
-        body = body.child(section_title("Layout", false));
+        body = body.child(section_header(
+            "reset-layout",
+            "Layout",
+            false,
+            settings.is_layout_default(),
+            cx,
+            |v, _w, cx| {
+                v.sidebar_collapsed = false;
+                v.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+                v.update_settings(cx, Settings::reset_layout);
+                cx.notify();
+            },
+        ));
         body = body.child(sub_label("Tab bar"));
         body = body.child(segmented_row(
             "tab-bar",
@@ -612,7 +771,20 @@ impl RootView {
         ));
 
         // Font.
-        body = body.child(section_title("Font", false));
+        body = body.child(section_header(
+            "reset-font",
+            "Font",
+            false,
+            settings.is_font_default(),
+            cx,
+            |v, w, cx| {
+                v.settings_popover = None;
+                v.update_settings(cx, Settings::reset_font);
+                v.reset_scroll_row_skip();
+                v.clamp_scroll(Some(w), cx);
+                cx.notify();
+            },
+        ));
         let families = {
             let s = crate::ui::lock_shared(&self.shared);
             s.font_families()
@@ -629,13 +801,18 @@ impl RootView {
         } else {
             self.font_popover_scrolled = false;
         }
+        let font_max_y = f32::from(self.font_list_scroll_handle.max_offset().y);
+        let font_offset_y = -f32::from(self.font_list_scroll_handle.offset().y);
         let mut font_list = div()
             .id("font-popover-list")
             .track_scroll(&self.font_list_scroll_handle)
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .min_h_0()
             .max_h(px(280.0))
+            .when(font_max_y > 1.0, |d| d.pr(px(4.0)))
             .overflow_scroll();
         for fam in families.iter() {
             let selected = fam == &settings.font_family;
@@ -676,7 +853,72 @@ impl RootView {
             }
             font_list = font_list.child(item);
         }
-        let font_popover = popover_panel(OverlayId::FontPopover, font_list, palette, cx);
+        let mut font_list_wrap = div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .max_h(px(280.0))
+            .child(font_list);
+        if font_max_y > 1.0 {
+            let viewport_h =
+                f32::from(self.font_list_scroll_handle.bounds().size.height).clamp(120.0, 280.0);
+            let total_h = viewport_h + font_max_y;
+            let thumb_h = ((viewport_h / total_h) * viewport_h).clamp(28.0, viewport_h);
+            let travel = (viewport_h - thumb_h).max(1.0);
+            let ratio = (font_offset_y / font_max_y).clamp(0.0, 1.0);
+            let thumb_top = ratio * travel;
+            let sb_entity = cx.entity();
+            let thumb_color = if self.font_list_scrollbar_dragging {
+                palette.accent
+            } else {
+                palette.text_dim.opacity(0.45)
+            };
+            font_list_wrap = font_list_wrap.child(
+                div()
+                    .id("font-popover-scrollbar")
+                    .relative()
+                    .flex_none()
+                    .w(px(10.0))
+                    .h(px(viewport_h))
+                    .my(px(2.0))
+                    .flex()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, e: &gpui::MouseDownEvent, _w, cx| {
+                            cx.stop_propagation();
+                            v.font_list_scrollbar_dragging = true;
+                            if let Some(bounds) = v.font_list_scrollbar_bounds {
+                                v.apply_font_list_scroll_from_y(e.position.y, bounds, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(thumb_top))
+                            .left(px(3.0))
+                            .w(px(4.0))
+                            .h(px(thumb_h))
+                            .rounded_full()
+                            .bg(thumb_color),
+                    )
+                    .child(
+                        canvas(
+                            |bounds, _w, _cx| bounds,
+                            move |bounds, _, _w, cx| {
+                                sb_entity.update(cx, |v, _cx| {
+                                    v.font_list_scrollbar_bounds = Some(bounds);
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            );
+        }
+        let font_popover = popover_panel(OverlayId::FontPopover, font_list_wrap, palette, cx);
         body = body.child(settings_popover_row(
             PopoverRowSpec {
                 id: "font-family-row",
@@ -686,6 +928,7 @@ impl RootView {
                 overlay: OverlayId::FontPopover,
                 anchor_bounds: self.font_family_row_bounds,
                 popover: font_popover,
+                tooltips: settings.tooltips,
             },
             palette,
             cx,
@@ -747,6 +990,7 @@ impl RootView {
                 overlay: OverlayId::StylePopover,
                 anchor_bounds: self.font_style_row_bounds,
                 popover: style_popover,
+                tooltips: settings.tooltips,
             },
             palette,
             cx,
@@ -774,8 +1018,14 @@ impl RootView {
                 .border_color(palette.border)
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.menu))
-                .tooltip(move |_w, cx| {
-                    crate::ui::tooltip::tip("Click for ±1 pt · Shift+click for ±4 pt", palette, cx)
+                .when(tooltips_detailed, |d| {
+                    d.tooltip(move |_w, cx| {
+                        crate::ui::tooltip::tip(
+                            "Click for ±1 pt · Shift+click for ±4 pt",
+                            palette,
+                            cx,
+                        )
+                    })
                 })
                 .child(label)
                 .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
@@ -927,7 +1177,17 @@ impl RootView {
         body = body.child(preview);
 
         // Appearance.
-        body = body.child(section_title("Appearance", false));
+        body = body.child(section_header(
+            "reset-appearance",
+            "Appearance",
+            false,
+            settings.is_appearance_default(),
+            cx,
+            |v, _w, cx| {
+                v.update_settings(cx, Settings::reset_appearance);
+                cx.notify();
+            },
+        ));
         body = body.child(sub_label("Palette"));
         let style_buttons: Vec<(&str, &str, bool)> = ThemeStyle::all()
             .iter()
@@ -981,6 +1241,7 @@ impl RootView {
         body = body.child(segmented_row_with_disabled(
             "theme",
             &theme_buttons,
+            settings.tooltips,
             palette,
             cx,
             |v, id, _w, cx| {
@@ -1000,6 +1261,165 @@ impl RootView {
                 cx.notify();
             },
         ));
+        body = body.child(sub_label("Tooltips"));
+        let tooltip_buttons: Vec<(&str, &str, bool)> = TooltipMode::all()
+            .iter()
+            .map(|m| (tooltip_id(*m), m.label(), settings.tooltips == *m))
+            .collect();
+        body = body.child(segmented_row(
+            "tooltips-mode",
+            &tooltip_buttons,
+            palette,
+            cx,
+            |v, id, _w, cx| {
+                let mode = tooltip_from_id(id);
+                if v.settings().tooltips == mode {
+                    return;
+                }
+                v.update_settings(cx, |s| s.tooltips = mode);
+                cx.notify();
+            },
+        ));
+        body = body.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_dim)
+                .child(settings.tooltips.description()),
+        );
+
+        // Reset settings.
+        body = body.child(section_title("Reset settings", false));
+        let all_default = settings.is_all_default();
+        let reset_actions = if self.settings_reset_armed && !all_default {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("settings-reset-confirm")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(palette.danger)
+                        .text_color(palette.bg)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .child("Confirm reset")
+                        .on_click(cx.listener(|v, _e, w, cx| {
+                            v.settings_reset_armed = false;
+                            v.settings_popover = None;
+                            v.sidebar_collapsed = false;
+                            v.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+                            v.zoom = 1.0;
+                            v.update_settings(cx, |s| *s = Settings::default());
+                            {
+                                let s = crate::ui::lock_shared(&v.shared);
+                                if let Some(spell) = &s.spell {
+                                    spell.set_language(String::new());
+                                }
+                            }
+                            v.invalidate_spellcheck(false);
+                            v.reset_scroll_row_skip();
+                            v.clamp_scroll(Some(w), cx);
+                            v.save_session_all_async(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("settings-reset-cancel")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_size(px(12.0))
+                        .bg(palette.bg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_color(palette.text_dim)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.menu).text_color(palette.text))
+                        .child("Cancel")
+                        .on_click(cx.listener(|v, _e, _w, cx| {
+                            v.settings_reset_armed = false;
+                            cx.notify();
+                        })),
+                )
+        } else {
+            let mut btn = div()
+                .id("settings-reset-all")
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .border_1()
+                .child("Reset all settings");
+            if all_default {
+                btn = btn
+                    .bg(palette.card)
+                    .border_color(palette.border.opacity(0.45))
+                    .text_color(palette.text_dim.opacity(0.38));
+            } else {
+                btn = btn
+                    .bg(palette.bg)
+                    .border_color(palette.border)
+                    .text_color(palette.text)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(palette.menu)
+                            .border_color(palette.danger.opacity(0.75))
+                            .text_color(palette.danger)
+                    })
+                    .on_click(cx.listener(|v, _e, _w, cx| {
+                        v.settings_reset_armed = true;
+                        cx.notify();
+                    }));
+            }
+            div().flex().flex_row().items_center().child(btn)
+        };
+        let reset_card = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Restore all defaults"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_dim)
+                            .child(
+                                "Resets every preference — proofing, session behavior, layout, font, appearance, tooltips, and print setup — back to defaults. Open tabs, unsaved notes, and saved files are not touched.",
+                            ),
+                    ),
+            )
+            .child(reset_actions);
+        body = body.child(reset_card);
 
         // About.
         body = body.child(section_title("About", false));
@@ -1142,5 +1562,21 @@ fn style_id(style: ThemeStyle) -> &'static str {
         ThemeStyle::Scintilla => "scintilla",
         ThemeStyle::Lagoon => "lagoon",
         ThemeStyle::System => "system",
+    }
+}
+
+fn tooltip_id(mode: TooltipMode) -> &'static str {
+    match mode {
+        TooltipMode::Standard => "standard",
+        TooltipMode::Detailed => "detailed",
+        TooltipMode::Off => "off",
+    }
+}
+
+fn tooltip_from_id(id: &str) -> TooltipMode {
+    match id {
+        "detailed" => TooltipMode::Detailed,
+        "off" => TooltipMode::Off,
+        _ => TooltipMode::Standard,
     }
 }

@@ -282,3 +282,62 @@ fn drag_select_past_edge_autoscrolls(cx: &mut gpui::TestAppContext) {
         gpui::Modifiers::default(),
     );
 }
+
+#[test]
+fn middle_autoscroll_velocity_and_cursor_follow_deadzone_and_direction() {
+    use crate::ui::render::{
+        AUTOSCROLL_DEADZONE_PX, autoscroll_cursor_style, autoscroll_velocity_px_per_sec,
+    };
+    use gpui::CursorStyle;
+
+    // Inside deadzone: zero velocity, neutral anchor cursor.
+    assert_eq!(autoscroll_velocity_px_per_sec(0.0, 0.0, true), (0.0, 0.0));
+    assert_eq!(
+        autoscroll_velocity_px_per_sec(AUTOSCROLL_DEADZONE_PX, -AUTOSCROLL_DEADZONE_PX, true),
+        (0.0, 0.0)
+    );
+    assert_eq!(
+        autoscroll_cursor_style(5.0, 5.0, false),
+        CursorStyle::ResizeUpDown
+    );
+    assert_eq!(
+        autoscroll_cursor_style(5.0, 5.0, true),
+        CursorStyle::Crosshair
+    );
+
+    // Beyond deadzone: horizontal suppressed when wrap is on, quadratic acceleration.
+    let (vx_wrap, vy_wrap) = autoscroll_velocity_px_per_sec(80.0, 60.0, false);
+    assert_eq!(vx_wrap, 0.0);
+    assert!(vy_wrap > 0.0);
+    assert_eq!(
+        autoscroll_cursor_style(80.0, 60.0, false),
+        CursorStyle::ResizeDown
+    );
+    assert_eq!(
+        autoscroll_cursor_style(0.0, -60.0, true),
+        CursorStyle::ResizeUp
+    );
+    assert_eq!(
+        autoscroll_cursor_style(-80.0, 0.0, true),
+        CursorStyle::ResizeLeft
+    );
+    assert_eq!(
+        autoscroll_cursor_style(80.0, 0.0, true),
+        CursorStyle::ResizeRight
+    );
+    assert_eq!(
+        autoscroll_cursor_style(60.0, 60.0, true),
+        CursorStyle::ResizeUpRightDownLeft
+    );
+    assert_eq!(
+        autoscroll_cursor_style(60.0, -60.0, true),
+        CursorStyle::ResizeUpLeftDownRight
+    );
+
+    // Quadratic growth: further away scrolls strictly faster, capped at 9000 px/s.
+    let (_, slow) = autoscroll_velocity_px_per_sec(0.0, 30.0, true);
+    let (_, fast) = autoscroll_velocity_px_per_sec(0.0, 120.0, true);
+    let (_, capped) = autoscroll_velocity_px_per_sec(0.0, 2000.0, true);
+    assert!(fast > slow * 5.0);
+    assert_eq!(capped, 9000.0);
+}

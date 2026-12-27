@@ -514,3 +514,222 @@ fn new_untitled_tabs_use_the_settings_defaults() {
     assert_eq!(tab.saved_eol, LineEnding::Lf);
     assert!(!tab.has_unsaved_changes(), "a fresh tab is not dirty");
 }
+
+#[test]
+fn tab_drop_beyond_strip_respects_hysteresis_for_topbar_and_sidebar() {
+    use crate::ui::render::tab_drop_beyond_strip;
+    use gpui::{Bounds, point, px, size};
+
+    let top_strip = Bounds::new(point(px(10.0), px(32.0)), size(px(500.0), px(34.0)));
+    // Inside or slight slip stays in reorder mode.
+    assert!(!tab_drop_beyond_strip(
+        top_strip,
+        point(px(200.0), px(50.0)),
+        true
+    ));
+    assert!(!tab_drop_beyond_strip(
+        top_strip,
+        point(px(200.0), px(100.0)),
+        true
+    ));
+    // Pulling well down into the editor triggers detach.
+    assert!(tab_drop_beyond_strip(
+        top_strip,
+        point(px(200.0), px(120.0)),
+        true
+    ));
+
+    let side_strip = Bounds::new(point(px(0.0), px(64.0)), size(px(260.0), px(500.0)));
+    assert!(!tab_drop_beyond_strip(
+        side_strip,
+        point(px(280.0), px(200.0)),
+        false
+    ));
+    assert!(tab_drop_beyond_strip(
+        side_strip,
+        point(px(320.0), px(200.0)),
+        false
+    ));
+}
+
+#[test]
+fn tab_reorder_target_computes_exact_before_and_after_slots() {
+    use crate::ui::render::compute_tab_reorder_target;
+
+    // [A(0), B(1), C(2)] dragging A (from = 0):
+    assert_eq!(compute_tab_reorder_target(0, 0, false, 3), None);
+    assert_eq!(compute_tab_reorder_target(0, 0, true, 3), None);
+    assert_eq!(compute_tab_reorder_target(0, 1, false, 3), None); // before B == already 0
+    assert_eq!(compute_tab_reorder_target(0, 1, true, 3), Some(1)); // after B -> [B, A, C]
+    assert_eq!(compute_tab_reorder_target(0, 2, false, 3), Some(1)); // before C -> [B, A, C]
+    assert_eq!(compute_tab_reorder_target(0, 2, true, 3), Some(2)); // after C -> [B, C, A]
+
+    // [A(0), B(1), C(2)] dragging C (from = 2):
+    assert_eq!(compute_tab_reorder_target(2, 0, false, 3), Some(0)); // before A -> [C, A, B]
+    assert_eq!(compute_tab_reorder_target(2, 0, true, 3), Some(1)); // after A -> [A, C, B]
+    assert_eq!(compute_tab_reorder_target(2, 1, false, 3), Some(1)); // before B -> [A, C, B]
+    assert_eq!(compute_tab_reorder_target(2, 1, true, 3), None); // after B == already 2
+    assert_eq!(compute_tab_reorder_target(2, 2, false, 3), None);
+}
+
+#[gpui::test]
+fn closing_last_clean_tab_closes_window_like_win11_notepad(cx: &mut gpui::TestAppContext) {
+    let (root, vcx) = setup_root_view_with_text(cx, String::new());
+    let tab_id = vcx.read_entity(&root, |view, _cx| view.tabs[0].id);
+    assert_eq!(vcx.cx.update(|cx| cx.windows().len()), 1);
+
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.close_tab_by_id(tab_id, window, cx);
+        });
+    });
+    vcx.cx.run_until_parked();
+    assert_eq!(
+        vcx.cx.update(|cx| cx.windows().len()),
+        0,
+        "closing the last clean tab must close the window"
+    );
+}
+
+#[gpui::test]
+fn closing_last_dirty_tab_prompts_then_closes_window_on_dont_save(cx: &mut gpui::TestAppContext) {
+    let (root, vcx) = setup_root_view_with_text(cx, String::new());
+    let tab_id = vcx.update(|_w, cx| {
+        root.update(cx, |view, _cx| {
+            let tab = &mut view.tabs[0];
+            tab.buffer.insert_text("unsaved work");
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.close_tab_by_id(tab_id, window, cx);
+        });
+    });
+    assert!(
+        vcx.read_entity(&root, |view, _cx| view.pending_confirm.is_some()),
+        "closing a dirty last tab must prompt before closing the window"
+    );
+    assert_eq!(vcx.cx.update(|cx| cx.windows().len()), 1);
+
+    vcx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.confirm_dont_save(window, cx);
+        });
+    });
+    vcx.cx.run_until_parked();
+    assert_eq!(
+        vcx.cx.update(|cx| cx.windows().len()),
+        0,
+        "confirming Don't Save on the last tab must close the window"
+    );
+}
+
+#[gpui::test]
+fn tab_transfer_preserves_undo_history_and_blocks_during_save_or_modal(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root_a, vcx_a) = setup_root_view_with_text(cx, "alpha".to_owned());
+    let lines: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let moved_id = vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, cx| {
+            view.new_tab(cx);
+            let tab = view.active_tab_mut().expect("active tab");
+            tab.buffer.insert_text(&lines);
+            tab.buffer.insert_text("tail");
+            tab.scroll_line = 7;
+            tab.refresh_dirty();
+            tab.id
+        })
+    });
+
+    // Guard: blocked while save_in_flight or pending_confirm is active.
+    vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, _cx| {
+            view.save_in_flight = true;
+            assert!(!view.can_transfer_tab(moved_id));
+            view.save_in_flight = false;
+            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            assert!(!view.can_transfer_tab(moved_id));
+            view.pending_confirm = None;
+            assert!(view.can_transfer_tab(moved_id));
+        });
+    });
+
+    // Detach into a brand-new window.
+    let detached = vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, cx| {
+            view.detach_tab_to_new_window(moved_id, Some((160.0, 120.0)), cx)
+        })
+    });
+    assert!(detached);
+    vcx_a.cx.run_until_parked();
+
+    assert_eq!(vcx_a.read_entity(&root_a, |v, _| v.tabs.len()), 1);
+    assert_eq!(
+        vcx_a.cx.update(|cx| cx.windows().len()),
+        2,
+        "detaching from a 2-tab window must spawn a second window"
+    );
+
+    // Detaching the sole remaining tab in Window A must be a no-op.
+    let sole_id = vcx_a.read_entity(&root_a, |v, _| v.tabs[0].id);
+    let detached_sole = vcx_a.update(|_w, cx| {
+        root_a.update(cx, |view, cx| {
+            view.detach_tab_to_new_window(sole_id, Some((200.0, 200.0)), cx)
+        })
+    });
+    assert!(
+        !detached_sole,
+        "detaching the sole tab of a 1-tab window must be a no-op"
+    );
+
+    // Find the newly opened Window B and verify undo history + dirty + scroll survived zero-copy.
+    let root_b = vcx_a.cx.update(|cx| {
+        let roots = crate::ui::lock_shared(&root_a.read(cx).shared)
+            .roots
+            .clone();
+        roots
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .find(|e| e.entity_id() != root_a.entity_id())
+            .expect("second window RootView")
+    });
+    let expected_full = format!("{lines}tail");
+    vcx_a.cx.update(|cx| {
+        root_b.update(cx, |view, _cx| {
+            assert_eq!(view.tabs.len(), 1);
+            let tab = &mut view.tabs[0];
+            assert_eq!(tab.id, moved_id);
+            assert_eq!(tab.buffer.text(), expected_full);
+            assert!(tab.dirty);
+            assert_eq!(tab.scroll_line, 7);
+            assert!(
+                tab.buffer.undo(),
+                "undo history must survive zero-copy detach"
+            );
+            assert_ne!(tab.buffer.text(), expected_full);
+        });
+    });
+
+    // Re-attach Window A's sole tab into Window B: A must close silently, B now holds 2 tabs.
+    let transferred = vcx_a.update(|window, cx| {
+        root_a.update(cx, |view, cx| {
+            view.transfer_tab_to_target(sole_id, root_b.clone(), None, window, cx)
+        })
+    });
+    assert!(transferred);
+    vcx_a.cx.run_until_parked();
+    assert_eq!(
+        vcx_a.cx.read_entity(&root_b, |v, _| v.tabs.len()),
+        2,
+        "target window must now hold both tabs"
+    );
+    assert_eq!(
+        vcx_a.cx.update(|cx| cx.windows().len()),
+        1,
+        "source 1-tab window must close silently after transferring its sole tab"
+    );
+}

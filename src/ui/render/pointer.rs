@@ -1,14 +1,78 @@
 //! Editor canvas pointer (mouse click, drag-select, wheel/trackpad scroll) handlers.
 
+use std::time::Instant;
+
 use gpui::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
-    Window,
+    Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+    ScrollEvent, Window,
 };
 
 use super::super::editor::ScrollbarAxis;
 use super::super::root_view::{
-    ContextMenu, RootView, ScrollbarDrag, SidebarDrag, SidebarResizeDrag, SpellTarget, Stage,
+    ContextMenu, MiddleAutoscroll, RootView, ScrollbarDrag, SidebarDrag, SidebarResizeDrag,
+    SpellTarget, Stage,
 };
+
+pub(crate) const AUTOSCROLL_DEADZONE_PX: f32 = 14.0;
+
+/// Compute `(vx, vy)` in logical pixels per second from `(dx, dy)` offset
+/// relative to the middle-click autoscroll anchor.
+pub(crate) fn autoscroll_velocity_px_per_sec(
+    dx: f32,
+    dy: f32,
+    allow_horizontal: bool,
+) -> (f32, f32) {
+    let axis = |d: f32| -> f32 {
+        let abs = d.abs();
+        if abs <= AUTOSCROLL_DEADZONE_PX {
+            return 0.0;
+        }
+        let excess = abs - AUTOSCROLL_DEADZONE_PX;
+        let speed = (excess * 4.5 + excess * excess * 0.085).min(9000.0);
+        speed * d.signum()
+    };
+    let vx = if allow_horizontal { axis(dx) } else { 0.0 };
+    let vy = axis(dy);
+    (vx, vy)
+}
+
+/// Directional OS cursor matching the active middle-click autoscroll vector.
+pub(crate) fn autoscroll_cursor_style(dx: f32, dy: f32, allow_horizontal: bool) -> CursorStyle {
+    let eff_dx = if allow_horizontal && dx.abs() > AUTOSCROLL_DEADZONE_PX {
+        dx
+    } else {
+        0.0
+    };
+    let eff_dy = if dy.abs() > AUTOSCROLL_DEADZONE_PX {
+        dy
+    } else {
+        0.0
+    };
+    if eff_dx == 0.0 && eff_dy == 0.0 {
+        return if allow_horizontal {
+            CursorStyle::Crosshair
+        } else {
+            CursorStyle::ResizeUpDown
+        };
+    }
+    if eff_dx == 0.0 || eff_dy.abs() > eff_dx.abs() * 2.0 {
+        if eff_dy < 0.0 {
+            CursorStyle::ResizeUp
+        } else {
+            CursorStyle::ResizeDown
+        }
+    } else if eff_dy == 0.0 || eff_dx.abs() > eff_dy.abs() * 2.0 {
+        if eff_dx < 0.0 {
+            CursorStyle::ResizeLeft
+        } else {
+            CursorStyle::ResizeRight
+        }
+    } else if (eff_dx > 0.0 && eff_dy > 0.0) || (eff_dx < 0.0 && eff_dy < 0.0) {
+        CursorStyle::ResizeUpRightDownLeft
+    } else {
+        CursorStyle::ResizeUpLeftDownRight
+    }
+}
 
 impl RootView {
     pub(super) fn on_editor_mouse_down(
@@ -28,6 +92,20 @@ impl RootView {
             self.context_menu = None;
         }
         if self.stage != Stage::Editor {
+            return;
+        }
+        if event.button == MouseButton::Middle {
+            if self.middle_autoscroll.is_some() {
+                self.stop_middle_autoscroll(cx);
+            } else {
+                self.start_middle_autoscroll(event.position, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.middle_autoscroll.is_some() {
+            self.stop_middle_autoscroll(cx);
+            cx.stop_propagation();
             return;
         }
         self.pointer_pos = Some(event.position);
@@ -242,6 +320,30 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.pointer_pos = Some(event.position);
+        if let Some(state) = self.middle_autoscroll.as_mut() {
+            state.cursor = event.position;
+            let dx = f32::from(state.cursor.x - state.anchor.x);
+            let dy = f32::from(state.cursor.y - state.anchor.y);
+            if event.pressed_button == Some(MouseButton::Middle)
+                && dx.hypot(dy) > AUTOSCROLL_DEADZONE_PX
+            {
+                state.dragged = true;
+            }
+            self.drive_middle_autoscroll(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.font_list_scrollbar_dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.font_list_scrollbar_dragging = false;
+                cx.notify();
+                return;
+            }
+            if let Some(bounds) = self.font_list_scrollbar_bounds {
+                self.apply_font_list_scroll_from_y(event.position.y, bounds, cx);
+            }
+            return;
+        }
         if self.font_size_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.font_size_dragging = false;
@@ -402,17 +504,146 @@ impl RootView {
         }
     }
 
-    pub(super) fn on_root_mouse_up(
+    pub(super) fn on_root_middle_mouse_up(
         &mut self,
-        _e: &MouseUpEvent,
-        _w: &mut Window,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.middle_autoscroll.is_some_and(|s| s.dragged) {
+            self.stop_middle_autoscroll(cx);
+        }
+    }
+
+    pub(crate) fn start_middle_autoscroll(
+        &mut self,
+        anchor: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.is_selecting = false;
+        self.drag_word = None;
+        self.scrollbar_drag = None;
+        self.middle_autoscroll = Some(MiddleAutoscroll {
+            anchor,
+            cursor: anchor,
+            dragged: false,
+            last_step: Instant::now(),
+        });
+        self.drive_middle_autoscroll(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_middle_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.middle_autoscroll.take().is_some() {
+            self.middle_autoscroll_animating = false;
+            cx.notify();
+        }
+    }
+
+    fn drive_middle_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.middle_autoscroll_animating || self.middle_autoscroll.is_none() {
+            return;
+        }
+        self.middle_autoscroll_animating = true;
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |v, cx| {
+                v.step_middle_autoscroll(window, cx);
+            });
+        });
+    }
+
+    fn step_middle_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.middle_autoscroll_animating = false;
+        if self.stage != Stage::Editor {
+            self.middle_autoscroll = None;
+            return;
+        }
+        let Some(state) = self.middle_autoscroll.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = now
+            .duration_since(state.last_step)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        state.last_step = now;
+        let dx = f32::from(state.cursor.x - state.anchor.x);
+        let dy = f32::from(state.cursor.y - state.anchor.y);
+        let wrap_on = self.settings().word_wrap;
+        let (vx, vy) = autoscroll_velocity_px_per_sec(dx, dy, !wrap_on);
+
+        let mut moved = false;
+        if vy != 0.0 {
+            self.scroll_by_pixels(vy * dt, Some(window));
+            moved = true;
+        }
+        if vx != 0.0 && !wrap_on {
+            let max_scroll_x = self.layout.as_ref().and_then(|layout| {
+                let tab = self.active_tab()?;
+                if layout.tab_id != tab.id {
+                    return None;
+                }
+                let max_row_w = layout
+                    .rows
+                    .iter()
+                    .map(|r| f32::from(r.shaped.width()))
+                    .fold(0.0_f32, f32::max);
+                let view_w = f32::from(layout.bounds.size.width);
+                Some((max_row_w + 16.0 - view_w).max(0.0))
+            });
+            if let Some(tab) = self.active_tab_mut() {
+                let mut next = (tab.scroll_x + vx * dt).max(0.0);
+                if let Some(max_x) = max_scroll_x {
+                    next = next.min(max_x.max(tab.scroll_x));
+                }
+                if (next - tab.scroll_x).abs() > 0.01 {
+                    tab.scroll_x = next;
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.mark_session_dirty();
+            cx.notify();
+        }
+        self.drive_middle_autoscroll(window, cx);
+    }
+
+    pub(super) fn on_root_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_drag = {
+            let wid = window.window_handle().window_id();
+            let mut s = crate::ui::lock_shared(&self.shared);
+            if s.active_tab_drag
+                .is_some_and(|drag| drag.source_window_id == wid)
+            {
+                s.active_tab_drag.take()
+            } else {
+                None
+            }
+        };
+        if self.tab_drop_target.take().is_some() {
+            cx.notify();
+        }
+        if let Some(drag) = pending_drag {
+            self.finish_tab_drag(drag.tab_id, event.position, window, cx);
+        }
         self.pointer_pos = None;
         self.is_selecting = false;
         self.drag_word = None;
         if self.font_size_dragging {
             self.font_size_dragging = false;
+            cx.notify();
+        }
+        if self.font_list_scrollbar_dragging {
+            self.font_list_scrollbar_dragging = false;
             cx.notify();
         }
         if self.sidebar_drag.is_some() {
@@ -421,6 +652,67 @@ impl RootView {
         if self.scrollbar_drag.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Resolve a tab drag released outside any same-window tab chip:
+    /// - Over another Scintilla window (respecting real OS Z-order) -> attach.
+    /// - Outside all Scintilla windows, or past the strip's tear-off band in
+    ///   the source window -> detach into a new window at the cursor.
+    /// - Still inside the source strip's hysteresis band -> cancel cleanly.
+    fn finish_tab_drag(
+        &mut self,
+        tab_id: u64,
+        release_pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = window.scale_factor().max(0.1);
+        let hit = cursor_screen_hit();
+        let drop_logical = hit.map(|(px_x, px_y, _)| (px_x as f32 / scale, px_y as f32 / scale));
+        let hit_hwnd = hit.and_then(|(_, _, h)| h);
+
+        // 1. Check whether the cursor landed on another Scintilla window
+        //    (respecting OS Z-order so obscured windows behind other apps
+        //    are never falsely targeted).
+        if let Some(target_hwnd) = hit_hwnd
+            && Some(target_hwnd) != self.hwnd_raw
+        {
+            let self_id = cx.entity_id();
+            let roots = crate::ui::lock_shared(&self.shared).roots.clone();
+            let mut matched = None;
+            for weak in roots {
+                let Some(entity) = weak.upgrade() else {
+                    continue;
+                };
+                if entity.entity_id() == self_id {
+                    continue;
+                }
+                if entity.read(cx).hwnd_raw == Some(target_hwnd) {
+                    matched = Some(entity);
+                    break;
+                }
+            }
+            if let Some(target_view) = matched {
+                self.transfer_tab_to_target(tab_id, target_view, None, window, cx);
+                return;
+            }
+        }
+
+        // 2. If still over the source window, require crossing the strip's
+        //    tear-off hysteresis band before detaching so small slips inside
+        //    the tab bar never spawn unwanted windows.
+        if hit_hwnd.is_some() && hit_hwnd == self.hwnd_raw {
+            let beyond = self.tab_strip_bounds.is_some_and(|strip| {
+                super::tabs::tab_drop_beyond_strip(strip, release_pos, self.settings().top_tab_bar)
+            });
+            if !beyond {
+                return;
+            }
+        }
+
+        // 3. Dropped outside all Scintilla windows (or past tear-off band):
+        //    detach into a new window at the cursor (no-op if only 1 tab).
+        self.detach_tab_to_new_window(tab_id, drop_logical, cx);
     }
 
     pub(crate) fn update_sidebar_drag(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
@@ -504,6 +796,24 @@ impl RootView {
                 cx.notify();
             }
         }
+    }
+
+    pub(crate) fn apply_font_list_scroll_from_y(
+        &mut self,
+        pointer_y: gpui::Pixels,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let max_y = f32::from(self.font_list_scroll_handle.max_offset().y);
+        if max_y <= 0.0 {
+            return;
+        }
+        let h = f32::from(bounds.size.height).max(1.0);
+        let ratio = ((f32::from(pointer_y - bounds.top())) / h).clamp(0.0, 1.0);
+        let target_y = ratio * max_y;
+        self.font_list_scroll_handle
+            .set_offset(gpui::point(gpui::px(0.0), gpui::px(-target_y)));
+        cx.notify();
     }
 
     pub(crate) fn apply_font_size_from_slider_x(
@@ -591,4 +901,36 @@ impl RootView {
         self.mark_session_dirty();
         cx.notify();
     }
+}
+
+/// Query the physical screen cursor position and the root top-level OS window
+/// handle directly beneath it (respecting OS Z-order).
+#[cfg(windows)]
+fn cursor_screen_hit() -> Option<(i32, i32, Option<isize>)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint,
+    };
+
+    let mut pt = POINT::default();
+    // SAFETY: `GetCursorPos` writes to a stack-local POD `POINT`;
+    // `WindowFromPoint` and `GetAncestor` are read-only queries against the
+    // Win32 window manager and do not transfer ownership of any HWND.
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        let child = WindowFromPoint(pt);
+        let root_hwnd = if child.0.is_null() {
+            None
+        } else {
+            let root = GetAncestor(child, GA_ROOT);
+            let chosen = if root.0.is_null() { child } else { root };
+            Some(chosen.0 as isize)
+        };
+        Some((pt.x, pt.y, root_hwnd))
+    }
+}
+
+#[cfg(not(windows))]
+fn cursor_screen_hit() -> Option<(i32, i32, Option<isize>)> {
+    None
 }

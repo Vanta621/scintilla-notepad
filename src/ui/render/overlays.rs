@@ -300,6 +300,7 @@ impl RootView {
                 v.close_find(w, cx);
             }));
 
+        let tooltips = self.settings().tooltips;
         let find_actions = div()
             .flex_none()
             .flex()
@@ -312,6 +313,7 @@ impl RootView {
                 "Previous match",
                 Some("Shift+F3"),
                 has_matches,
+                tooltips,
                 palette,
                 cx,
                 |v, w, cx| v.find_step(false, w, cx),
@@ -322,6 +324,7 @@ impl RootView {
                 "Next match",
                 Some("F3"),
                 has_matches,
+                tooltips,
                 palette,
                 cx,
                 |v, w, cx| v.find_step(true, w, cx),
@@ -332,6 +335,7 @@ impl RootView {
                 "Close",
                 Some("Esc"),
                 true,
+                tooltips,
                 palette,
                 cx,
                 |v, w, cx| v.close_find(w, cx),
@@ -350,6 +354,7 @@ impl RootView {
                 None,
                 regex_invalid,
                 find_focused,
+                tooltips,
                 palette,
                 cx,
             ));
@@ -380,6 +385,7 @@ impl RootView {
                 "Match exact letter case",
                 None,
                 opts.case_sensitive,
+                tooltips,
                 palette,
                 cx,
                 |v, _w, cx| {
@@ -397,6 +403,7 @@ impl RootView {
                 "Match whole words only",
                 None,
                 opts.whole_word,
+                tooltips,
                 palette,
                 cx,
                 |v, _w, cx| {
@@ -414,6 +421,7 @@ impl RootView {
                 "Use regular expressions",
                 None,
                 opts.use_regex,
+                tooltips,
                 palette,
                 cx,
                 |v, _w, cx| {
@@ -431,6 +439,7 @@ impl RootView {
                 "Wrap search around document ends",
                 None,
                 opts.wrap_around,
+                tooltips,
                 palette,
                 cx,
                 |v, _w, cx| {
@@ -450,6 +459,7 @@ impl RootView {
                 "Toggle replace bar",
                 Some("Ctrl+H"),
                 self.replace_open,
+                tooltips,
                 palette,
                 cx,
                 |v, _w, cx| {
@@ -476,8 +486,10 @@ impl RootView {
                         cx,
                         |v, w, cx| v.replace_current(w, cx),
                     )
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip("Replace current match", palette, cx)
+                    .when(self.settings().tooltips.shows_detailed(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip("Replace current match", palette, cx)
+                        })
                     }),
                 )
                 .child(
@@ -490,8 +502,10 @@ impl RootView {
                         cx,
                         |v, w, cx| v.replace_all_active(w, cx),
                     )
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip("Replace all matches", palette, cx)
+                    .when(self.settings().tooltips.shows_detailed(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip("Replace all matches", palette, cx)
+                        })
                     }),
                 );
             col = col.child(
@@ -511,6 +525,7 @@ impl RootView {
                         None,
                         false,
                         replace_focused,
+                        tooltips,
                         palette,
                         cx,
                     ))
@@ -654,6 +669,7 @@ fn field_wrap_with_badge(
     badge: Option<(String, gpui::Rgba)>,
     invalid: bool,
     focused: bool,
+    tooltips: crate::session::TooltipMode,
     palette: crate::theme::Palette,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
@@ -673,7 +689,9 @@ fn field_wrap_with_badge(
             .text_color(palette.text_dim)
             .cursor_pointer()
             .hover(|s| s.text_color(palette.text))
-            .tooltip(move |_w, cx| crate::ui::tooltip::tip("Clear field", palette, cx))
+            .when(tooltips.shows_standard(), |d| {
+                d.tooltip(move |_w, cx| crate::ui::tooltip::tip("Clear field", palette, cx))
+            })
             .child("\u{00d7}")
             .on_click(cx.listener(move |_v, _e, w, cx| {
                 clear_field.update(cx, |f, cx| f.clear(w, cx));
@@ -785,10 +803,12 @@ fn find_icon_button(
     tooltip_label: &'static str,
     shortcut: Option<&'static str>,
     enabled: bool,
+    tooltips: crate::session::TooltipMode,
     palette: crate::theme::Palette,
     cx: &mut Context<RootView>,
     f: impl Fn(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
 ) -> Stateful<Div> {
+    let show_tip = tooltips.shows_standard();
     let btn = div()
         .id(id)
         .flex_none()
@@ -799,9 +819,11 @@ fn find_icon_button(
         .justify_center()
         .rounded(px(6.0))
         .text_size(px(12.0))
-        .tooltip(move |_w, cx| match shortcut {
-            Some(key) => crate::ui::tooltip::tip_key(tooltip_label, key, palette, cx),
-            None => crate::ui::tooltip::tip(tooltip_label, palette, cx),
+        .when(show_tip, |d| {
+            d.tooltip(move |_w, cx| match shortcut {
+                Some(key) => crate::ui::tooltip::tip_key(tooltip_label, key, palette, cx),
+                None => crate::ui::tooltip::tip(tooltip_label, palette, cx),
+            })
         })
         .child(label.to_owned());
     if enabled {
@@ -822,10 +844,12 @@ fn toggle_chip(
     tooltip_label: &'static str,
     shortcut: Option<&'static str>,
     active: bool,
+    tooltips: crate::session::TooltipMode,
     palette: crate::theme::Palette,
     cx: &mut Context<RootView>,
     f: impl Fn(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
 ) -> Stateful<Div> {
+    let show_tip = tooltips.shows_standard();
     let mut d = div()
         .id(id)
         .flex_none()
@@ -839,9 +863,11 @@ fn toggle_chip(
         .border_1()
         .cursor_pointer()
         .text_size(px(11.0))
-        .tooltip(move |_w, cx| match shortcut {
-            Some(key) => crate::ui::tooltip::tip_key(tooltip_label, key, palette, cx),
-            None => crate::ui::tooltip::tip(tooltip_label, palette, cx),
+        .when(show_tip, |d| {
+            d.tooltip(move |_w, cx| match shortcut {
+                Some(key) => crate::ui::tooltip::tip_key(tooltip_label, key, palette, cx),
+                None => crate::ui::tooltip::tip(tooltip_label, palette, cx),
+            })
         });
     d = if active {
         d.bg(palette.active_card)

@@ -733,6 +733,10 @@ impl RootView {
         }
     }
     fn act_back(&mut self, _: &BackToEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.middle_autoscroll.is_some() {
+            self.stop_middle_autoscroll(cx);
+            return;
+        }
         if self.pending_confirm.take().is_some() {
             self.restore_editor_focus(window, cx);
             cx.notify();

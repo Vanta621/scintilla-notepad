@@ -8,7 +8,7 @@ mod session_tick;
 mod tabs_io;
 mod window_open;
 
-pub use window_open::{open_app_window, open_window_from_paths};
+pub use window_open::{open_app_window, open_app_window_with_tab, open_window_from_paths};
 
 #[cfg(test)]
 mod tests;
@@ -42,11 +42,30 @@ pub struct ScrollbarDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MiddleAutoscroll {
+    /// Window-space anchor point where middle-click started.
+    pub anchor: Point<gpui::Pixels>,
+    /// Latest window-space cursor position.
+    pub cursor: Point<gpui::Pixels>,
+    /// True once pointer moved past the deadzone while middle button was held
+    /// (hold-to-pan exits on middle release; quick click locks until click/Esc).
+    pub dragged: bool,
+    /// Timestamp of last frame step for frame-rate-independent scroll speed.
+    pub last_step: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SidebarResizeDrag {
     pub start_width: f32,
     pub start_x: f32,
     pub prev_x: f32,
     pub armed_collapse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabDropTarget {
+    pub tab_id: u64,
+    pub after: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -370,8 +389,14 @@ pub struct RootView {
     pub sidebar_width: f32,
     pub sidebar_drag: Option<SidebarDrag>,
     pub tab_strip_bounds: Option<Bounds<gpui::Pixels>>,
+    /// Insertion line indicator target while dragging a tab inside this window.
+    pub tab_drop_target: Option<TabDropTarget>,
     pub font_size_slider_bounds: Option<Bounds<gpui::Pixels>>,
     pub font_size_dragging: bool,
+    pub font_list_scrollbar_bounds: Option<Bounds<gpui::Pixels>>,
+    pub font_list_scrollbar_dragging: bool,
+    /// Two-step inline confirmation for "Reset all settings".
+    pub settings_reset_armed: bool,
     /// Zero-copy internal clipboard keyed by OS clipboard sequence number
     /// (so in-app Ctrl+C -> Ctrl+V on huge selections is O(log N) / <1ms).
     pub internal_clipboard: Option<(u32, ropey::Rope)>,
@@ -399,6 +424,8 @@ pub struct RootView {
     pub is_selecting: bool,
     pub scrollbar_drag: Option<ScrollbarDrag>,
     pub scrollbar_hover: Option<ScrollbarAxis>,
+    pub middle_autoscroll: Option<MiddleAutoscroll>,
+    pub middle_autoscroll_animating: bool,
     /// Word range selected by a double-click, while dragging extends
     /// it word-wise. Cleared on mouse-up.
     pub drag_word: Option<(usize, usize)>,
@@ -414,6 +441,9 @@ pub struct RootView {
     pub maximized: bool,
     pub pending_suggest_word: Option<String>,
     pub window_handle: Option<WindowHandle<RootView>>,
+    /// Raw OS window handle (Win32 HWND) captured on open for Z-order
+    /// cross-window tab drop hit-testing without borrowing other windows.
+    pub hwnd_raw: Option<isize>,
     pub tabs_scroll_handle: gpui::ScrollHandle,
     /// Target offset for smooth tab-strip / sidebar scrolling.
     pub(crate) tabs_scroll_target: Option<gpui::Point<gpui::Pixels>>,
@@ -489,7 +519,6 @@ pub struct RootView {
 
 impl RootView {
     pub fn new(cx: &mut Context<Self>, shared: SharedHandle, spec: WindowSpec) -> Self {
-        let settings = crate::ui::lock_shared(&shared).settings.clone();
         let mut tabs = Vec::new();
         let base_id = {
             let mut s = crate::ui::lock_shared(&shared);
@@ -500,11 +529,40 @@ impl RootView {
         for (offset, init) in spec.tabs.into_iter().enumerate() {
             tabs.push(Self::build_tab(base_id + offset as u64, init));
         }
+        Self::new_with_live_tabs(
+            cx,
+            shared,
+            tabs,
+            spec.active,
+            spec.sidebar_collapsed,
+            spec.zoom,
+            spec.bounds,
+            spec.maximized,
+            spec.initial_error,
+        )
+    }
+
+    /// Construct a `RootView` directly from already-live `Tab` values (used
+    /// when detaching a tab into a new window: zero-copy, preserving full
+    /// `EditorBuffer`, undo history, dirty state, and scroll position).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_live_tabs(
+        cx: &mut Context<Self>,
+        shared: SharedHandle,
+        mut tabs: Vec<Tab>,
+        active: usize,
+        sidebar_collapsed: bool,
+        zoom: f32,
+        bounds: Option<Bounds<gpui::Pixels>>,
+        maximized: bool,
+        initial_error: Option<String>,
+    ) -> Self {
+        let settings = crate::ui::lock_shared(&shared).settings.clone();
         if tabs.is_empty() {
             tabs.push(Self::make_untitled_tab(&shared));
         }
-        let active = spec.active.min(tabs.len() - 1);
-        let banner = spec.initial_error.map(Banner::Error);
+        let active = active.min(tabs.len() - 1);
+        let banner = initial_error.map(Banner::Error);
         let find_field = cx.new(|cx| TextField::new(cx.focus_handle(), "Find"));
         let replace_field = cx.new(|cx| TextField::new(cx.focus_handle(), "Replace"));
         let goto_field = cx.new(|cx| TextField::new(cx.focus_handle(), "Line"));
@@ -528,18 +586,22 @@ impl RootView {
             tabs,
             closed_tabs: Vec::new(),
             active,
-            sidebar_collapsed: spec.sidebar_collapsed,
+            sidebar_collapsed,
             sidebar_width: settings.sidebar_width.clamp(
                 crate::session::SIDEBAR_WIDTH_MIN,
                 crate::session::SIDEBAR_WIDTH_MAX,
             ),
             sidebar_drag: None,
             tab_strip_bounds: None,
+            tab_drop_target: None,
             font_size_slider_bounds: None,
             font_size_dragging: false,
+            font_list_scrollbar_bounds: None,
+            font_list_scrollbar_dragging: false,
+            settings_reset_armed: false,
             internal_clipboard: None,
             always_on_top: false,
-            zoom: spec.zoom.clamp(0.5, 4.0),
+            zoom: zoom.clamp(0.5, 4.0),
             stage: Stage::Editor,
             open_menu: None,
             recent_sub_open: false,
@@ -567,6 +629,8 @@ impl RootView {
             is_selecting: false,
             scrollbar_drag: None,
             scrollbar_hover: None,
+            middle_autoscroll: None,
+            middle_autoscroll_animating: false,
             drag_word: None,
             banner,
             context_menu: None,
@@ -575,7 +639,7 @@ impl RootView {
             session_saved_at: None,
             next_external_check: Instant::now(),
             external_reload_in_flight: false,
-            bounds_rect: spec.bounds.map(|b| {
+            bounds_rect: bounds.map(|b| {
                 [
                     f32::from(b.origin.x),
                     f32::from(b.origin.y),
@@ -583,9 +647,10 @@ impl RootView {
                     f32::from(b.size.height),
                 ]
             }),
-            maximized: spec.maximized,
+            maximized,
             pending_suggest_word: None,
             window_handle: None,
+            hwnd_raw: None,
             tabs_scroll_handle: gpui::ScrollHandle::new(),
             tabs_scroll_target: None,
             tabs_scroll_animating: false,

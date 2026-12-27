@@ -9,7 +9,7 @@ use crate::session::OpenMode;
 
 use super::{
     Banner, RootView, SaveCompletion, SaveConflict, SaveJob, SaveOutcome, Stage, Tab, TabInit,
-    open_window_from_paths,
+    open_app_window_with_tab, open_window_from_paths,
 };
 
 /// Closed tabs kept for Ctrl+Shift+T, and how much text they may hold.
@@ -79,9 +79,12 @@ impl RootView {
         self.set_active_tab(self.tabs.len() - 1, cx);
     }
 
-    fn force_close_tab(&mut self, id: u64) {
+    /// Remove a tab unconditionally and push a snapshot to `closed_tabs`.
+    /// Returns `true` when that removed the window's last tab (caller must
+    /// close the window instead of spawning a blank tab).
+    fn force_close_tab(&mut self, id: u64) -> bool {
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
-            return;
+            return self.tabs.is_empty();
         };
         self.context_menu = None;
         let active_id = self.active_tab().map(|t| t.id);
@@ -92,10 +95,10 @@ impl RootView {
         let in_sidebar = !self.settings().top_tab_bar;
         self.tabs.remove(pos);
         if self.tabs.is_empty() {
-            let tab = Self::make_untitled_tab(&self.shared);
-            self.tabs.push(tab);
             self.active = 0;
-        } else if self.active >= self.tabs.len() {
+            return true;
+        }
+        if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if pos < self.active {
             self.active -= 1;
@@ -111,6 +114,39 @@ impl RootView {
             // a tab left of the active one), so compare identity, not index.
             self.scroll_active_tab_into_view();
         }
+        false
+    }
+
+    /// Close this window after its last tab was explicitly closed (Windows 11
+    /// Notepad behaviour). When it is the last open window, clear the saved
+    /// session so the explicitly closed tab does not resurrect on next launch;
+    /// when other windows remain, mark one of them session-dirty so the
+    /// manifest drops this closed window.
+    fn close_window_after_last_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.session_dirty_at = None;
+        self.force_close = true;
+        if cx.windows().len() <= 1 {
+            let store = crate::ui::lock_shared(&self.shared).store.clone();
+            let _ = store.clear_session();
+        } else {
+            let self_id = cx.entity_id();
+            let roots = crate::ui::lock_shared(&self.shared).roots.clone();
+            for weak in roots {
+                if let Some(other) = weak.upgrade()
+                    && other.entity_id() != self_id
+                {
+                    other.update(cx, |v, _cx| v.mark_session_dirty());
+                    break;
+                }
+            }
+        }
+        if let Some(w) = window {
+            w.remove_window();
+        } else if let Some(handle) = self.window_handle {
+            let _ = handle.update(cx, |_view, w, _cx| {
+                w.remove_window();
+            });
+        }
     }
 
     pub fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -125,11 +161,175 @@ impl RootView {
             .unwrap_or(false);
         if dirty {
             self.prompt_close_tabs(vec![id], window, cx);
+        } else if self.force_close_tab(id) {
+            self.close_window_after_last_tab(Some(window), cx);
         } else {
-            self.force_close_tab(id);
             self.mark_session_dirty();
             cx.notify();
         }
+    }
+
+    /// Whether `tab_id` can safely be moved out of this window right now.
+    /// Blocks transfer while a save modal, save conflict, or active save job
+    /// could otherwise deliver its outcome back to this window for a moved tab.
+    pub(crate) fn can_transfer_tab(&self, tab_id: u64) -> bool {
+        if self.pending_confirm.is_some() || self.save_in_flight {
+            return false;
+        }
+        if self
+            .pending_save_conflict
+            .as_ref()
+            .is_some_and(|c| c.tab_id == tab_id)
+        {
+            return false;
+        }
+        if self.save_queue.iter().any(|(id, _)| *id == tab_id) {
+            return false;
+        }
+        self.tabs.iter().any(|t| t.id == tab_id)
+    }
+
+    /// Zero-copy extraction of a live `Tab` for cross-window transfer or
+    /// detach. Preserves `EditorBuffer` (rope, undo stack, cursor, selection),
+    /// dirty state, and scroll position without touching disk or cloning text.
+    pub(crate) fn take_tab_for_transfer(&mut self, tab_id: u64) -> Option<Tab> {
+        if !self.can_transfer_tab(tab_id) {
+            return None;
+        }
+        let pos = self.tabs.iter().position(|t| t.id == tab_id)?;
+        let active_id = self.active_tab().map(|t| t.id);
+        let mut tab = self.tabs.remove(pos);
+        // Cancel any window-scoped background word count and invalidate
+        // window-specific find/spell caches so the destination window
+        // recomputes them cleanly on its next tick.
+        tab.word_job = None;
+        tab.find_matches.clear();
+        tab.find_current = None;
+        tab.find_rev = u64::MAX;
+        tab.spell_rev = u64::MAX;
+
+        if let Some(Banner::ExternalChanged { path }) = &self.banner
+            && tab.path.as_deref() == Some(path.as_path())
+        {
+            self.banner = None;
+        }
+        self.context_menu = None;
+        self.sidebar_close_pad = 0.0;
+        self.tabs_scroll_target = None;
+
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if Some(tab_id) == active_id {
+            self.active = pos.min(self.tabs.len() - 1);
+        } else if let Some(aid) = active_id
+            && let Some(new_pos) = self.tabs.iter().position(|t| t.id == aid)
+        {
+            self.active = new_pos;
+        } else {
+            self.active = self.active.min(self.tabs.len() - 1);
+        }
+        self.mark_session_dirty();
+        Some(tab)
+    }
+
+    /// Accept a `Tab` moved from another window and activate it.
+    pub(crate) fn accept_transferred_tab(
+        &mut self,
+        tab: Tab,
+        insert_at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = insert_at.map_or(self.tabs.len(), |i| i.min(self.tabs.len()));
+        self.tabs.insert(idx, tab);
+        self.context_menu = None;
+        self.sidebar_close_pad = 0.0;
+        self.tabs_scroll_target = None;
+        self.stage = Stage::Editor;
+        self.set_active_tab(idx, cx);
+        self.mark_session_dirty();
+        cx.notify();
+    }
+
+    /// Detach `tab_id` from this window into a brand-new Scintilla window
+    /// placed near `drop_screen_logical` (logical screen coordinates).
+    /// No-op when this window only holds one tab or the tab cannot transfer.
+    pub(crate) fn detach_tab_to_new_window(
+        &mut self,
+        tab_id: u64,
+        drop_screen_logical: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(tab) = self.take_tab_for_transfer(tab_id) else {
+            return false;
+        };
+        let (w, h) = self
+            .bounds_rect
+            .map(|r| (r[2].max(400.0), r[3].max(360.0)))
+            .unwrap_or((1024.0, 700.0));
+        let bounds = drop_screen_logical
+            .map(|(x, y)| gpui::Bounds {
+                // Do not clamp to >= 0: secondary monitors left/above primary
+                // legitimately have negative screen coordinates on Windows.
+                origin: gpui::point(gpui::px(x - 80.0), gpui::px(y - 20.0)),
+                size: gpui::size(gpui::px(w), gpui::px(h)),
+            })
+            .or_else(|| {
+                self.bounds_rect.map(|r| gpui::Bounds {
+                    origin: gpui::point(gpui::px(r[0] + 32.0), gpui::px(r[1] + 32.0)),
+                    size: gpui::size(gpui::px(w), gpui::px(h)),
+                })
+            });
+        let shared = self.shared.clone();
+        let zoom = self.zoom;
+        let sidebar_collapsed = self.sidebar_collapsed;
+        cx.defer(move |cx| {
+            open_app_window_with_tab(cx, &shared, tab, zoom, sidebar_collapsed, bounds);
+        });
+        cx.notify();
+        true
+    }
+
+    /// Move `tab_id` from this window into `target_view`. If this window held
+    /// only that single tab, it closes silently without wiping the session.
+    pub(crate) fn transfer_tab_to_target(
+        &mut self,
+        tab_id: u64,
+        target_view: gpui::Entity<RootView>,
+        insert_at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if target_view.entity_id() == cx.entity_id() {
+            return false;
+        }
+        if target_view.read(cx).pending_confirm.is_some() {
+            return false;
+        }
+        let Some(tab) = self.take_tab_for_transfer(tab_id) else {
+            return false;
+        };
+        let target_window = target_view.update(cx, |target, cx| {
+            target.accept_transferred_tab(tab, insert_at, cx);
+            target.window_handle
+        });
+        if let Some(handle) = target_window {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_v, win, _cx| {
+                    win.activate_window();
+                });
+            });
+        }
+        if self.tabs.is_empty() {
+            self.session_dirty_at = None;
+            self.force_close = true;
+            window.remove_window();
+        } else {
+            cx.notify();
+        }
+        true
     }
 
     fn prompt_close_tabs(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,11 +378,18 @@ impl RootView {
         cx.stop_propagation();
         match pending {
             SaveCompletion::CloseTabs(ids) => {
+                let mut emptied = false;
                 for id in &ids {
-                    self.force_close_tab(*id);
+                    if self.force_close_tab(*id) {
+                        emptied = true;
+                    }
                 }
-                self.mark_session_dirty();
-                cx.notify();
+                if emptied || self.tabs.is_empty() {
+                    self.close_window_after_last_tab(Some(window), cx);
+                } else {
+                    self.mark_session_dirty();
+                    cx.notify();
+                }
             }
             SaveCompletion::CloseWindow => {
                 self.session_dirty_at = None;
@@ -564,8 +771,15 @@ impl RootView {
         }
         match completion {
             SaveCompletion::CloseTabs(ids) => {
+                let mut emptied = false;
                 for id in &ids {
-                    self.force_close_tab(*id);
+                    if self.force_close_tab(*id) {
+                        emptied = true;
+                    }
+                }
+                if emptied || self.tabs.is_empty() {
+                    self.close_window_after_last_tab(None, cx);
+                    return;
                 }
                 self.mark_session_dirty();
             }

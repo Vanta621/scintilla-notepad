@@ -7,10 +7,50 @@ use gpui::{
     SharedString, Stateful, Styled, Window, canvas, div, prelude::*, px, svg,
 };
 
-use super::super::root_view::{MenuKind, RootView, SidebarDrag, SidebarResizeDrag};
+use super::super::root_view::{MenuKind, RootView, SidebarDrag, SidebarResizeDrag, TabDropTarget};
 use super::TabDrag;
 
 pub(super) const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M19.65 9.66L22.03 10.14L22.03 13.86L19.65 14.34L19.39 15.06L19.06 15.76L20.41 17.78L17.78 20.41L15.76 19.06L15.06 19.39L14.34 19.65L13.86 22.03L10.14 22.03L9.66 19.65L8.94 19.39L8.24 19.06L6.22 20.41L3.59 17.78L4.94 15.76L4.61 15.06L4.35 14.34L1.97 13.86L1.97 10.14L4.35 9.66L4.61 8.94L4.94 8.24L3.59 6.22L6.22 3.59L8.24 4.94L8.94 4.61L9.66 4.35L10.14 1.97L13.86 1.97L14.34 4.35L15.06 4.61L15.76 4.94L17.78 3.59L20.41 6.22L19.06 8.24L19.39 8.94ZM15.4 12a3.4 3.4 0 1 1-6.8 0a3.4 3.4 0 1 1 6.8 0Z"/></svg>"#;
+
+/// Compute the final index in `tabs` after moving `from` to before (`after = false`)
+/// or after (`after = true`) `hovered`. Returns `None` when the drop would leave
+/// the tab in its existing position.
+pub(crate) fn compute_tab_reorder_target(
+    from: usize,
+    hovered: usize,
+    after: bool,
+    len: usize,
+) -> Option<usize> {
+    if from >= len || hovered >= len {
+        return None;
+    }
+    let slot = hovered + usize::from(after);
+    if slot == from || slot == from + 1 {
+        return None;
+    }
+    Some(if slot > from { slot - 1 } else { slot })
+}
+
+/// Whether a tab drag pointer position has crossed outside the tab strip's
+/// reorder hysteresis band (triggering tear-off on release and pausing
+/// in-strip edge auto-scroll).
+pub(crate) fn tab_drop_beyond_strip(
+    strip: gpui::Bounds<gpui::Pixels>,
+    pos: gpui::Point<gpui::Pixels>,
+    is_top_bar: bool,
+) -> bool {
+    if is_top_bar {
+        pos.y > strip.bottom() + px(44.0)
+            || pos.y < strip.top() - px(28.0)
+            || pos.x < strip.left() - px(36.0)
+            || pos.x > strip.right() + px(36.0)
+    } else {
+        pos.x > strip.right() + px(44.0)
+            || pos.x < strip.left() - px(28.0)
+            || pos.y < strip.top() - px(36.0)
+            || pos.y > strip.bottom() + px(36.0)
+    }
+}
 
 impl RootView {
     /// Horizontal tab strip (top-tab-bar setting): same tab model
@@ -31,7 +71,12 @@ impl RootView {
                 (t.id, t.display_name(), tip_label, t.dirty)
             })
             .collect();
+        let tooltips = self.settings().tooltips;
         let active_id = self.active_tab().map(|t| t.id);
+        let drop_target = self.tab_drop_target;
+        let dragging_tab_id = crate::ui::lock_shared(&self.shared)
+            .active_tab_drag
+            .map(|d| d.tab_id);
         let tab_offset = self.tabs_scroll_handle.offset();
         let tab_max_offset = self.tabs_scroll_handle.max_offset();
         let has_overflow = tab_max_offset.x > px(1.0);
@@ -68,11 +113,17 @@ impl RootView {
                     let Some(bounds) = v.tab_strip_bounds else {
                         return;
                     };
+                    let pos = event.event.position;
+                    if tab_drop_beyond_strip(bounds, pos, true) {
+                        if v.tab_drop_target.take().is_some() {
+                            cx.notify();
+                        }
+                        return;
+                    }
                     let max_x = v.tabs_scroll_handle.max_offset().x;
                     if max_x <= px(0.0) {
                         return;
                     }
-                    let pos = event.event.position;
                     let edge = px(44.0);
                     if pos.x < bounds.left() + edge {
                         v.smooth_scroll_tabs(px(48.0), px(0.0), window, cx);
@@ -83,6 +134,8 @@ impl RootView {
             ));
         for (idx, (id, name, tip_label, dirty)) in tabs_snapshot.into_iter().enumerate() {
             let is_active = Some(id) == active_id;
+            let is_dragging = dragging_tab_id == Some(id);
+            let is_drop_target = drop_target.is_some_and(|t| t.tab_id == id);
             let drag_name = name.clone();
             let mut chip = div()
                 .id(format!("top-tab-{id}"))
@@ -99,24 +152,31 @@ impl RootView {
                 .rounded_t(px(7.0))
                 .border_1()
                 .border_b_0()
-                .border_color(if is_active {
+                .border_color(if is_drop_target {
+                    palette.accent.opacity(0.6)
+                } else if is_active {
                     palette.border
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .bg(if is_active {
+                .bg(if is_drop_target {
+                    palette.accent.opacity(0.12)
+                } else if is_active {
                     palette.bg
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .when(!is_active, |d| {
+                .when(is_dragging, |d| d.opacity(0.42))
+                .when(!is_active && !is_drop_target && !is_dragging, |d| {
                     d.hover(|s| {
                         s.bg(palette.card.opacity(0.65))
                             .border_color(palette.border)
                             .text_color(palette.text)
                     })
                 })
-                .tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label.clone(), palette, cx))
+                .when(tooltips.shows_standard(), |d| {
+                    d.tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label.clone(), palette, cx))
+                })
                 .cursor_pointer()
                 .on_click(cx.listener(move |v: &mut RootView, _e, _w, cx| {
                     if let Some(pos) = v.tabs.iter().position(|t| t.id == id)
@@ -159,27 +219,96 @@ impl RootView {
                     .cursor_pointer()
                     .child("\u{00d7}")
                     .hover(|s| s.bg(palette.card).text_color(palette.text))
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip_key("Close tab", "Ctrl+W", palette, cx)
+                    .when(tooltips.shows_standard(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip_key("Close tab", "Ctrl+W", palette, cx)
+                        })
                     })
                     .on_click(cx.listener(move |v: &mut RootView, _e, window, cx| {
                         cx.stop_propagation();
                         v.close_tab_by_id(id, window, cx);
                     })),
             );
+            if let Some(target) = drop_target
+                && target.tab_id == id
+            {
+                let mut line = div()
+                    .absolute()
+                    .top(px(3.0))
+                    .bottom(px(3.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(palette.accent)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-2.0))
+                            .left(px(-1.5))
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    );
+                line = if target.after {
+                    line.right(px(-3.5))
+                } else {
+                    line.left(px(-3.5))
+                };
+                chip = chip.child(line);
+            }
+            let shared_for_drag = self.shared.clone();
             chip = chip
                 .on_drag(
                     TabDrag {
-                        from: idx,
+                        tab_id: id,
                         name: drag_name,
                         dirty,
                         palette,
                     },
-                    |drag, _pos, _w, cx| cx.new(|_| drag.clone()),
+                    move |drag, _pos, window, cx| {
+                        crate::ui::lock_shared(&shared_for_drag).active_tab_drag =
+                            Some(crate::ui::ActiveTabDrag {
+                                source_window_id: window.window_handle().window_id(),
+                                tab_id: drag.tab_id,
+                            });
+                        cx.new(|_| drag.clone())
+                    },
                 )
+                .on_drag_move(cx.listener(
+                    move |v: &mut RootView, event: &DragMoveEvent<TabDrag>, _w, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        let after = event.event.position.x >= event.bounds.center().x;
+                        let next = v
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == drag.tab_id)
+                            .and_then(|from| {
+                                compute_tab_reorder_target(from, idx, after, v.tabs.len())
+                            })
+                            .map(|_| TabDropTarget { tab_id: id, after });
+                        if v.tab_drop_target != next {
+                            v.tab_drop_target = next;
+                            cx.notify();
+                        }
+                    },
+                ))
                 .on_drop(
-                    cx.listener(move |v: &mut RootView, drag: &TabDrag, _w, cx| {
-                        v.reorder_tab(drag.from, idx, cx);
+                    cx.listener(move |v: &mut RootView, drag: &TabDrag, window, cx| {
+                        {
+                            let mut s = crate::ui::lock_shared(&v.shared);
+                            if s.active_tab_drag.is_some_and(|a| a.tab_id == drag.tab_id) {
+                                s.active_tab_drag = None;
+                            }
+                        }
+                        let after = v
+                            .tab_drop_target
+                            .take()
+                            .is_some_and(|t| t.tab_id == id && t.after);
+                        v.reorder_tab_by_id(drag.tab_id, idx, after, cx);
+                        cx.stop_active_drag(window);
                     }),
                 );
             chips = chips.child(chip);
@@ -220,7 +349,11 @@ impl RootView {
                 .justify_center()
                 .rounded(px(6.0))
                 .text_size(px(14.0))
-                .tooltip(move |_w, cx| crate::ui::tooltip::tip("Scroll tabs left", palette, cx))
+                .when(tooltips.shows_standard(), |d| {
+                    d.tooltip(move |_w, cx| {
+                        crate::ui::tooltip::tip("Scroll tabs left", palette, cx)
+                    })
+                })
                 .child("\u{2039}");
             if can_scroll_left {
                 left_btn = left_btn
@@ -300,7 +433,11 @@ impl RootView {
                 .justify_center()
                 .rounded(px(6.0))
                 .text_size(px(14.0))
-                .tooltip(move |_w, cx| crate::ui::tooltip::tip("Scroll tabs right", palette, cx))
+                .when(tooltips.shows_standard(), |d| {
+                    d.tooltip(move |_w, cx| {
+                        crate::ui::tooltip::tip("Scroll tabs right", palette, cx)
+                    })
+                })
                 .child("\u{203A}");
             if can_scroll_right {
                 right_btn = right_btn
@@ -336,8 +473,10 @@ impl RootView {
                         .text_color(palette.text_dim)
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.card).text_color(palette.text))
-                        .tooltip(move |_w, cx| {
-                            crate::ui::tooltip::tip_key("New tab", "Ctrl+N", palette, cx)
+                        .when(tooltips.shows_standard(), |d| {
+                            d.tooltip(move |_w, cx| {
+                                crate::ui::tooltip::tip_key("New tab", "Ctrl+N", palette, cx)
+                            })
                         })
                         .on_click(cx.listener(|v, _e, _w, cx| v.new_tab(cx)))
                         .child("+"),
@@ -356,7 +495,11 @@ impl RootView {
                         .justify_center()
                         .rounded_md()
                         .cursor_pointer()
-                        .tooltip(move |_w, cx| crate::ui::tooltip::tip("Settings", palette, cx))
+                        .when(tooltips.shows_standard(), |d| {
+                            d.tooltip(move |_w, cx| {
+                                crate::ui::tooltip::tip("Settings", palette, cx)
+                            })
+                        })
                         .group("top-settings-btn")
                         .child(
                             div().flex_none().child(
@@ -381,11 +524,6 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
-        let armed_collapse = matches!(
-            self.sidebar_drag,
-            Some(SidebarDrag::Resize(r)) if r.armed_collapse
-        );
-        let is_resizing = matches!(self.sidebar_drag, Some(SidebarDrag::Resize(_)));
         let mut col = div()
             .id("sidebar-panel")
             .relative()
@@ -462,11 +600,17 @@ impl RootView {
                     let Some(bounds) = v.tab_strip_bounds else {
                         return;
                     };
+                    let pos = event.event.position;
+                    if tab_drop_beyond_strip(bounds, pos, false) {
+                        if v.tab_drop_target.take().is_some() {
+                            cx.notify();
+                        }
+                        return;
+                    }
                     let max_y = v.tabs_scroll_handle.max_offset().y;
                     if max_y <= px(0.0) {
                         return;
                     }
-                    let pos = event.event.position;
                     let edge = px(36.0);
                     if pos.y < bounds.top() + edge {
                         v.smooth_scroll_tabs(px(0.0), px(42.0), window, cx);
@@ -475,11 +619,18 @@ impl RootView {
                     }
                 },
             ));
+        let sidebar_drop_target = self.tab_drop_target;
+        let sidebar_dragging_id = crate::ui::lock_shared(&self.shared)
+            .active_tab_drag
+            .map(|d| d.tab_id);
         for (idx, (id, name, dirty, preview)) in tabs_snapshot.into_iter().enumerate() {
             let is_active = Some(id) == active_id;
+            let is_dragging = sidebar_dragging_id == Some(id);
+            let is_drop_target = sidebar_drop_target.is_some_and(|t| t.tab_id == id);
             let drag_name = name.clone();
             let mut row = div()
                 .id(format!("tab-row-{id}"))
+                .relative()
                 .flex_none()
                 .h(px(62.0))
                 .flex()
@@ -490,17 +641,22 @@ impl RootView {
                 .py(px(6.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(if is_active {
+                .border_color(if is_drop_target {
+                    palette.accent.opacity(0.6)
+                } else if is_active {
                     palette.border
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .bg(if is_active {
+                .bg(if is_drop_target {
+                    palette.accent.opacity(0.12)
+                } else if is_active {
                     palette.active_card
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .when(!is_active, |d| {
+                .when(is_dragging, |d| d.opacity(0.42))
+                .when(!is_active && !is_drop_target && !is_dragging, |d| {
                     d.hover(|s| s.bg(palette.card).border_color(palette.border))
                 })
                 .cursor_pointer()
@@ -565,19 +721,86 @@ impl RootView {
                         v.close_tab_by_id(id, window, cx);
                     })),
             );
+            if let Some(target) = sidebar_drop_target
+                && target.tab_id == id
+            {
+                let mut line = div()
+                    .absolute()
+                    .left(px(4.0))
+                    .right(px(4.0))
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(palette.accent)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-2.0))
+                            .top(px(-1.5))
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    );
+                line = if target.after {
+                    line.bottom(px(-3.5))
+                } else {
+                    line.top(px(-3.5))
+                };
+                row = row.child(line);
+            }
+            let shared_for_drag = self.shared.clone();
             row = row
                 .on_drag(
                     TabDrag {
-                        from: idx,
+                        tab_id: id,
                         name: drag_name,
                         dirty,
                         palette,
                     },
-                    |drag, _pos, _w, cx| cx.new(|_| drag.clone()),
+                    move |drag, _pos, window, cx| {
+                        crate::ui::lock_shared(&shared_for_drag).active_tab_drag =
+                            Some(crate::ui::ActiveTabDrag {
+                                source_window_id: window.window_handle().window_id(),
+                                tab_id: drag.tab_id,
+                            });
+                        cx.new(|_| drag.clone())
+                    },
                 )
+                .on_drag_move(cx.listener(
+                    move |v: &mut RootView, event: &DragMoveEvent<TabDrag>, _w, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        let after = event.event.position.y >= event.bounds.center().y;
+                        let next = v
+                            .tabs
+                            .iter()
+                            .position(|t| t.id == drag.tab_id)
+                            .and_then(|from| {
+                                compute_tab_reorder_target(from, idx, after, v.tabs.len())
+                            })
+                            .map(|_| TabDropTarget { tab_id: id, after });
+                        if v.tab_drop_target != next {
+                            v.tab_drop_target = next;
+                            cx.notify();
+                        }
+                    },
+                ))
                 .on_drop(
-                    cx.listener(move |v: &mut RootView, drag: &TabDrag, _w, cx| {
-                        v.reorder_tab(drag.from, idx, cx);
+                    cx.listener(move |v: &mut RootView, drag: &TabDrag, window, cx| {
+                        {
+                            let mut s = crate::ui::lock_shared(&v.shared);
+                            if s.active_tab_drag.is_some_and(|a| a.tab_id == drag.tab_id) {
+                                s.active_tab_drag = None;
+                            }
+                        }
+                        let after = v
+                            .tab_drop_target
+                            .take()
+                            .is_some_and(|t| t.tab_id == id && t.after);
+                        v.reorder_tab_by_id(drag.tab_id, idx, after, cx);
+                        cx.stop_active_drag(window);
                     }),
                 );
             tabs_col = tabs_col.child(row);
@@ -598,8 +821,10 @@ impl RootView {
                 .text_color(palette.text_dim)
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.card).text_color(palette.text))
-                .tooltip(move |_w, cx| {
-                    crate::ui::tooltip::tip_key("New tab", "Ctrl+N", palette, cx)
+                .when(self.settings().tooltips.shows_detailed(), |d| {
+                    d.tooltip(move |_w, cx| {
+                        crate::ui::tooltip::tip_key("New tab", "Ctrl+N", palette, cx)
+                    })
                 })
                 .on_click(cx.listener(|v, _e, _w, cx| v.new_tab(cx)))
                 .child(div().flex_1().min_w_0().child("New tab"))
@@ -662,9 +887,19 @@ impl RootView {
                 .on_click(cx.listener(|v, _e, window, cx| v.open_settings(window, cx))),
         );
 
-        // Thin 1px visual seam centered inside a 10px interactive hit surface:
-        // drag to resize, drag past left threshold to arm collapse on release,
-        // double-click to reset to default width.
+        col
+    }
+
+    /// Full-height 14px unobstructed hit zone centered on the sidebar's right
+    /// seam, mounted *after* both the sidebar and the editor so neither sibling
+    /// can steal pointer hit-testing.
+    pub(super) fn render_sidebar_resize_handle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let palette = self.palette;
+        let armed_collapse = matches!(
+            self.sidebar_drag,
+            Some(SidebarDrag::Resize(r)) if r.armed_collapse
+        );
+        let is_resizing = matches!(self.sidebar_drag, Some(SidebarDrag::Resize(_)));
         let seam_color = if armed_collapse {
             palette.danger
         } else if is_resizing {
@@ -677,67 +912,88 @@ impl RootView {
         } else {
             px(1.0)
         };
-        col = col.child(
-            div()
-                .id("sidebar-resize-edge")
-                .group("sidebar-resize-edge")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right(px(-5.0))
-                .w(px(10.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_col_resize()
-                .tooltip(move |_w, cx| {
+        let active_bg = if armed_collapse {
+            palette.danger.opacity(0.14)
+        } else {
+            palette.accent.opacity(0.14)
+        };
+        let hover_bg = if armed_collapse {
+            palette.danger.opacity(0.12)
+        } else {
+            palette.accent.opacity(0.10)
+        };
+        div()
+            .id("sidebar-resize-edge")
+            .group("sidebar-resize-edge")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(self.sidebar_width - 7.0))
+            .w(px(14.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_col_resize()
+            .when(is_resizing, |el| el.bg(active_bg))
+            .hover(move |s| s.bg(hover_bg))
+            .when(self.settings().tooltips.shows_detailed(), |d| {
+                d.tooltip(move |_w, cx| {
                     crate::ui::tooltip::tip(
                         "Drag to resize · Double-click to reset · Pull left to close",
                         palette,
                         cx,
                     )
                 })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|v, event: &gpui::MouseDownEvent, _w, cx| {
-                        cx.stop_propagation();
-                        if event.click_count >= 2 {
-                            v.sidebar_drag = None;
-                            v.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
-                            v.update_settings(cx, |s| {
-                                s.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
-                            });
-                            cx.notify();
-                            return;
-                        }
-                        let x = f32::from(event.position.x);
-                        v.sidebar_drag = Some(SidebarDrag::Resize(SidebarResizeDrag {
-                            start_width: v.sidebar_width,
-                            start_x: x,
-                            prev_x: x,
-                            armed_collapse: false,
-                        }));
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, event: &gpui::MouseDownEvent, _w, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        v.sidebar_drag = None;
+                        v.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
+                        v.update_settings(cx, |s| {
+                            s.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
+                        });
                         cx.notify();
-                    }),
-                )
-                .child(div().h_full().w(seam_w).bg(seam_color).group_hover(
-                    "sidebar-resize-edge",
-                    |s| {
-                        s.w(px(2.0)).bg(if armed_collapse {
-                            palette.danger
-                        } else {
-                            palette.accent
-                        })
-                    },
-                )),
-        );
-        col
+                        return;
+                    }
+                    let x = f32::from(event.position.x);
+                    v.sidebar_drag = Some(SidebarDrag::Resize(SidebarResizeDrag {
+                        start_width: v.sidebar_width,
+                        start_x: x,
+                        prev_x: x,
+                        armed_collapse: false,
+                    }));
+                    cx.notify();
+                }),
+            )
+            .child(div().h_full().w(seam_w).bg(seam_color).group_hover(
+                "sidebar-resize-edge",
+                |s| {
+                    s.w(px(2.0)).bg(if armed_collapse {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    })
+                },
+            ))
     }
 
-    fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+    fn reorder_tab_by_id(
+        &mut self,
+        tab_id: u64,
+        hovered: usize,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
-        }
+        };
+        let Some(to) = compute_tab_reorder_target(from, hovered, after, self.tabs.len()) else {
+            cx.notify();
+            return;
+        };
         self.context_menu = None;
         let active_id = self.active_tab().map(|t| t.id);
         let tab = self.tabs.remove(from);
@@ -772,13 +1028,15 @@ impl RootView {
             .text_size(px(13.0))
             .text_color(palette.text_dim)
             .hover(|s| s.bg(palette.card).text_color(palette.text))
-            .tooltip(move |_w, cx| {
-                let label = if collapsed {
-                    "Expand sidebar"
-                } else {
-                    "Collapse sidebar"
-                };
-                crate::ui::tooltip::tip_key(label, "Ctrl+B", palette, cx)
+            .when(self.settings().tooltips.shows_standard(), |d| {
+                d.tooltip(move |_w, cx| {
+                    let label = if collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar"
+                    };
+                    crate::ui::tooltip::tip_key(label, "Ctrl+B", palette, cx)
+                })
             })
             .child(if collapsed { "»" } else { "«" })
             .on_click(cx.listener(|v, _e, _w, cx| v.toggle_sidebar(cx)))

@@ -248,6 +248,7 @@ impl RootView {
                 .map(|t| t.display_name())
                 .unwrap_or_default()
         };
+        let tooltips = self.settings().tooltips;
         let control = |id: &'static str,
                        glyph: &'static str,
                        tip_label: &'static str,
@@ -266,7 +267,9 @@ impl RootView {
                 .text_color(palette.text_dim)
                 .window_control_area(area)
                 .hover(|s| s.bg(palette.card).text_color(palette.text))
-                .tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label, palette, cx))
+                .when(tooltips.shows_standard(), |d| {
+                    d.tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label, palette, cx))
+                })
                 .child(glyph)
         };
         div()
@@ -398,8 +401,10 @@ impl RootView {
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(palette.text))
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip_key("Go to line", "Ctrl+G", palette, cx)
+                    .when(self.settings().tooltips.shows_detailed(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip_key("Go to line", "Ctrl+G", palette, cx)
+                        })
                     })
                     .child(format!("Ln {ln}, Col {col}"))
                     .on_click(cx.listener(|v, _e, w, cx| v.open_goto(w, cx))),
@@ -411,6 +416,7 @@ impl RootView {
                 } else {
                     format!("{spell_count} issues")
                 };
+                let show_detailed = self.settings().tooltips.shows_detailed();
                 row.child(
                     div()
                         .id("status-spell-issues")
@@ -422,12 +428,14 @@ impl RootView {
                         .gap(px(5.0))
                         .cursor_pointer()
                         .hover(|s| s.text_color(palette.text))
-                        .tooltip(move |_w, cx| {
-                            crate::ui::tooltip::tip(
-                                "Jump to next spelling or writing issue",
-                                palette,
-                                cx,
-                            )
+                        .when(show_detailed, |d| {
+                            d.tooltip(move |_w, cx| {
+                                crate::ui::tooltip::tip(
+                                    "Jump to next spelling or writing issue",
+                                    palette,
+                                    cx,
+                                )
+                            })
                         })
                         .child(
                             gpui::svg()
@@ -446,8 +454,10 @@ impl RootView {
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(palette.text))
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip_key("Toggle overwrite mode", "Ins", palette, cx)
+                    .when(self.settings().tooltips.shows_detailed(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip_key("Toggle overwrite mode", "Ins", palette, cx)
+                        })
                     })
                     .text_color(if overwrite {
                         palette.text
@@ -471,8 +481,10 @@ impl RootView {
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(palette.text))
-                    .tooltip(move |_w, cx| {
-                        crate::ui::tooltip::tip_key("Reset zoom to 100%", "Ctrl+0", palette, cx)
+                    .when(self.settings().tooltips.shows_detailed(), |d| {
+                        d.tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip_key("Reset zoom to 100%", "Ctrl+0", palette, cx)
+                        })
                     })
                     .child(format!("{zoom_pct}%"))
                     .on_click(cx.listener(|v, _e, w, cx| v.set_zoom(1.0, w, cx))),
@@ -516,12 +528,14 @@ impl RootView {
             .gap_1()
             .cursor_pointer()
             .hover(|s| s.text_color(palette.text))
-            .tooltip(move |_w, cx| {
-                let label = match kind {
-                    StatusMenuKind::Encoding => "Change text encoding",
-                    StatusMenuKind::Eol => "Change line ending",
-                };
-                crate::ui::tooltip::tip(label, palette, cx)
+            .when(self.settings().tooltips.shows_detailed(), |d| {
+                d.tooltip(move |_w, cx| {
+                    let label = match kind {
+                        StatusMenuKind::Encoding => "Change text encoding",
+                        StatusMenuKind::Eol => "Change line ending",
+                    };
+                    crate::ui::tooltip::tip(label, palette, cx)
+                })
             })
             .child(capture)
             .child(label)

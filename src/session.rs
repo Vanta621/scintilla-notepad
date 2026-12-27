@@ -29,6 +29,53 @@ pub enum OpenMode {
     NewWindow,
 }
 
+/// How broadly hover tooltips are shown across the UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TooltipMode {
+    /// Essential hints: icon-only buttons, disabled explanations, and truncated tabs.
+    #[default]
+    Standard,
+    /// Show tooltips on every surface, including menus, status items, and resize handles.
+    Detailed,
+    /// Suppress all hover tooltips.
+    Off,
+}
+
+impl TooltipMode {
+    pub const fn all() -> [Self; 3] {
+        [Self::Standard, Self::Detailed, Self::Off]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Detailed => "Detailed",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Standard => {
+                "Shows hints on icon-only buttons, disabled options, and truncated tabs."
+            }
+            Self::Detailed => {
+                "Shows tooltips across all controls, menus, status-bar items, and resize handles."
+            }
+            Self::Off => "Disables all hover tooltips across the app.",
+        }
+    }
+
+    pub const fn shows_standard(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn shows_detailed(self) -> bool {
+        matches!(self, Self::Detailed)
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -159,6 +206,9 @@ pub struct Settings {
     /// (the mode). Missing in older settings files → Default style.
     #[serde(default)]
     pub theme_style: ThemeStyle,
+    /// Hover tooltip verbosity across the UI.
+    #[serde(default)]
+    pub tooltips: TooltipMode,
     #[serde(default = "default_zoom")]
     pub zoom: f32,
     #[serde(default)]
@@ -223,6 +273,7 @@ impl Default for Settings {
             font_size: default_font_size(),
             theme: ThemeKind::System,
             theme_style: ThemeStyle::System,
+            tooltips: TooltipMode::Standard,
             zoom: default_zoom(),
             sidebar_collapsed: false,
             sidebar_width: default_sidebar_width(),
@@ -232,6 +283,136 @@ impl Default for Settings {
             default_eol: default_eol(),
             page_setup: PageSetupSettings::default(),
         }
+    }
+}
+
+impl Settings {
+    pub fn is_proofing_default(&self) -> bool {
+        let d = Self::default();
+        self.spellcheck == d.spellcheck
+            && self.autocorrect == d.autocorrect
+            && self.spell_language == d.spell_language
+            && self.spell_ignore_urls_paths == d.spell_ignore_urls_paths
+            && self.spell_ignore_code_tokens == d.spell_ignore_code_tokens
+            && self.spell_ignore_all_caps == d.spell_ignore_all_caps
+            && self.spell_check_repeated_words == d.spell_check_repeated_words
+            && self.spell_check_double_caps == d.spell_check_double_caps
+            && self.spell_check_sentence_caps == d.spell_check_sentence_caps
+            && self.spell_check_spacing == d.spell_check_spacing
+            && self.spell_skip_code_files == d.spell_skip_code_files
+            && self.autocorrect_double_caps == d.autocorrect_double_caps
+            && self.autocorrect_sentence_caps == d.autocorrect_sentence_caps
+            && self.autocorrect_repeated_words == d.autocorrect_repeated_words
+    }
+
+    pub fn reset_proofing(&mut self) {
+        let d = Self::default();
+        self.spellcheck = d.spellcheck;
+        self.autocorrect = d.autocorrect;
+        self.spell_language = d.spell_language;
+        self.spell_ignore_urls_paths = d.spell_ignore_urls_paths;
+        self.spell_ignore_code_tokens = d.spell_ignore_code_tokens;
+        self.spell_ignore_all_caps = d.spell_ignore_all_caps;
+        self.spell_check_repeated_words = d.spell_check_repeated_words;
+        self.spell_check_double_caps = d.spell_check_double_caps;
+        self.spell_check_sentence_caps = d.spell_check_sentence_caps;
+        self.spell_check_spacing = d.spell_check_spacing;
+        self.spell_skip_code_files = d.spell_skip_code_files;
+        self.autocorrect_double_caps = d.autocorrect_double_caps;
+        self.autocorrect_sentence_caps = d.autocorrect_sentence_caps;
+        self.autocorrect_repeated_words = d.autocorrect_repeated_words;
+    }
+
+    pub fn is_session_default(&self) -> bool {
+        let d = Self::default();
+        self.remember_session == d.remember_session && self.recent_enabled == d.recent_enabled
+    }
+
+    pub fn reset_session(&mut self) {
+        let d = Self::default();
+        self.remember_session = d.remember_session;
+        self.recent_enabled = d.recent_enabled;
+    }
+
+    pub fn is_opening_default(&self) -> bool {
+        self.open_mode == Self::default().open_mode
+    }
+
+    pub fn reset_opening(&mut self) {
+        self.open_mode = Self::default().open_mode;
+    }
+
+    pub fn is_new_tab_default(&self) -> bool {
+        let d = Self::default();
+        self.default_encoding == d.default_encoding && self.default_eol == d.default_eol
+    }
+
+    pub fn reset_new_tab(&mut self) {
+        let d = Self::default();
+        self.default_encoding = d.default_encoding;
+        self.default_eol = d.default_eol;
+    }
+
+    pub fn is_editing_default(&self) -> bool {
+        let d = Self::default();
+        self.word_wrap == d.word_wrap
+            && self.line_numbers == d.line_numbers
+            && self.highlight_current_line == d.highlight_current_line
+    }
+
+    pub fn reset_editing(&mut self) {
+        let d = Self::default();
+        self.word_wrap = d.word_wrap;
+        self.line_numbers = d.line_numbers;
+        self.highlight_current_line = d.highlight_current_line;
+    }
+
+    pub fn is_layout_default(&self) -> bool {
+        let d = Self::default();
+        self.top_tab_bar == d.top_tab_bar
+            && self.sidebar_collapsed == d.sidebar_collapsed
+            && (self.sidebar_width - d.sidebar_width).abs() < 0.01
+    }
+
+    pub fn reset_layout(&mut self) {
+        let d = Self::default();
+        self.top_tab_bar = d.top_tab_bar;
+        self.sidebar_collapsed = d.sidebar_collapsed;
+        self.sidebar_width = d.sidebar_width;
+    }
+
+    pub fn is_font_default(&self) -> bool {
+        let d = Self::default();
+        self.font_family == d.font_family
+            && self.font_style == d.font_style
+            && (self.font_size - d.font_size).abs() < 0.01
+    }
+
+    pub fn reset_font(&mut self) {
+        let d = Self::default();
+        self.font_family = d.font_family;
+        self.font_style = d.font_style;
+        self.font_size = d.font_size;
+    }
+
+    pub fn is_appearance_default(&self) -> bool {
+        let d = Self::default();
+        self.theme_style == d.theme_style
+            && self.theme == d.theme
+            && self.tooltips == d.tooltips
+            && self.status_bar == d.status_bar
+    }
+
+    pub fn reset_appearance(&mut self) {
+        let d = Self::default();
+        self.theme_style = d.theme_style;
+        self.theme = d.theme;
+        self.tooltips = d.tooltips;
+        self.status_bar = d.status_bar;
+    }
+
+    pub fn is_all_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 

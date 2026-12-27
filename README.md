@@ -1,10 +1,13 @@
-# Scintilla Notepad
+<p align="center">
+  <img src="assets/scintilla-logo.png" alt="Scintilla Notepad logo" width="96">
+</p>
 
-A fast, native Windows Notepad replacement written in Rust and GPUI.
-Built for everyday plain-text files and scratch notes — one native
-binary with tabs, floating Find/Replace with regex, offline Windows
-spell check and auto-correct, printing, and automatic session restore.
-Zero network calls, zero telemetry, no background daemon.
+<h1 align="center">Scintilla Notepad</h1>
+
+<p align="center">
+  A fast, native Windows Notepad replacement written in Rust and GPUI.<br>
+  One native binary with detachable tabs, floating Find/Replace with regex, offline Windows spell check and auto-correct, printing, and automatic session restore. Zero network calls, zero telemetry, no background daemon.
+</p>
 
 <p align="center">
   <picture>
@@ -36,10 +39,12 @@ Zero network calls, zero telemetry, no background daemon.
   optional line-number gutter and current-line highlight, native IME
   composition (CJK, dead keys, emoji picker), zoom (`50%`–`400%`),
   overwrite mode (`Ins`), and classic Notepad `F5` time/date insert.
-- **Two tab layouts:** Classic **top tab strip** by default (drag to
-  reorder with edge auto-scroll and styled drag previews, middle-click to
-  close, smooth wheel scrolling with edge fades and overflow chevrons) or
-  a **resizable left sidebar** (double-click edge to reset,
+- **Two tab layouts & detachable tabs:** Classic **top tab strip** by
+  default (drag to reorder with a landing-line indicator, edge
+  auto-scroll, and styled drag previews; drag out to detach into a new
+  window or drop onto another Scintilla window to attach; middle-click
+  to close; smooth wheel scrolling with edge fades and overflow
+  chevrons) or a **resizable left sidebar** (double-click edge to reset,
   pull-and-release to collapse or reopen) with live two-line document
   previews and zero-jump consecutive tab closing.
 - **Floating Find & Replace (`Ctrl+F` / `Ctrl+H`):** Match counter,

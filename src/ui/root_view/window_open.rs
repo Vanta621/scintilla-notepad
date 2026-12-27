@@ -13,7 +13,7 @@ use ropey::Rope;
 use crate::file_io;
 
 use super::super::SharedHandle;
-use super::{RootView, TabInit, WindowSpec};
+use super::{RootView, Tab, TabInit, WindowSpec};
 
 pub fn open_window_from_paths(shared: &SharedHandle, paths: Vec<PathBuf>, cx: &mut App) {
     let shared_bg = shared.clone();
@@ -204,11 +204,66 @@ pub(super) fn last_window_bounds(
     }
 }
 
+/// Extract the raw OS window handle (Win32 HWND) for Z-order hit-testing.
+#[cfg(windows)]
+pub(crate) fn window_hwnd_raw(window: &gpui::Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_hwnd_raw(_window: &gpui::Window) -> Option<isize> {
+    None
+}
+
+enum OpenPayload {
+    Spec(WindowSpec),
+    LiveTab {
+        tab: Box<Tab>,
+        zoom: f32,
+        sidebar_collapsed: bool,
+        bounds: Option<Bounds<Pixels>>,
+    },
+}
+
 pub fn open_app_window(cx: &mut App, shared: &SharedHandle, spec: WindowSpec) {
+    open_app_window_inner(cx, shared, OpenPayload::Spec(spec));
+}
+
+/// Open a new Scintilla window hosting an already-live `Tab` (zero-copy
+/// detach: preserves undo stack, dirty state, and scroll position).
+pub fn open_app_window_with_tab(
+    cx: &mut App,
+    shared: &SharedHandle,
+    tab: Tab,
+    zoom: f32,
+    sidebar_collapsed: bool,
+    bounds: Option<Bounds<Pixels>>,
+) {
+    open_app_window_inner(
+        cx,
+        shared,
+        OpenPayload::LiveTab {
+            tab: Box::new(tab),
+            zoom,
+            sidebar_collapsed,
+            bounds,
+        },
+    );
+}
+
+fn open_app_window_inner(cx: &mut App, shared: &SharedHandle, payload: OpenPayload) {
     let shared_for_builder = shared.clone();
     let shared_for_handle = shared.clone();
     let default_bounds = Bounds::centered(None, size(px(1024.0), px(700.0)), cx);
-    let bounds = match (spec.maximized, spec.bounds) {
+    let (maximized, explicit_bounds) = match &payload {
+        OpenPayload::Spec(spec) => (spec.maximized, spec.bounds),
+        OpenPayload::LiveTab { bounds, .. } => (false, *bounds),
+    };
+    let bounds = match (maximized, explicit_bounds) {
         (true, Some(b)) => WindowBounds::Maximized(b),
         (true, None) => WindowBounds::Maximized(default_bounds),
         (false, Some(b)) => WindowBounds::Windowed(b),
@@ -231,7 +286,30 @@ pub fn open_app_window(cx: &mut App, shared: &SharedHandle, spec: WindowSpec) {
                     view.on_bounds(window, cx);
                 })
                 .detach();
-                let mut root = RootView::new(cx, shared_for_builder.clone(), spec);
+                let mut root = match payload {
+                    OpenPayload::Spec(spec) => RootView::new(cx, shared_for_builder.clone(), spec),
+                    OpenPayload::LiveTab {
+                        tab,
+                        zoom,
+                        sidebar_collapsed,
+                        bounds,
+                    } => {
+                        let mut view = RootView::new_with_live_tabs(
+                            cx,
+                            shared_for_builder.clone(),
+                            vec![*tab],
+                            0,
+                            sidebar_collapsed,
+                            zoom,
+                            bounds,
+                            false,
+                            None,
+                        );
+                        view.mark_session_dirty();
+                        view
+                    }
+                };
+                root.hwnd_raw = window_hwnd_raw(window);
                 // The OS appearance decides `ThemeKind::System`; the
                 // observer keeps following it while the window is open.
                 root.appearance = window.appearance();
@@ -244,6 +322,17 @@ pub fn open_app_window(cx: &mut App, shared: &SharedHandle, spec: WindowSpec) {
                     Some(cx.observe_window_activation(window, |view, window, cx| {
                         if !window.is_window_active() {
                             view.context_menu = None;
+                            view.tab_drop_target = None;
+                            view.middle_autoscroll = None;
+                            view.middle_autoscroll_animating = false;
+                            let wid = window.window_handle().window_id();
+                            let mut s = crate::ui::lock_shared(&view.shared);
+                            if s.active_tab_drag
+                                .is_some_and(|drag| drag.source_window_id == wid)
+                            {
+                                s.active_tab_drag = None;
+                            }
+                            drop(s);
                             cx.notify();
                         }
                     }));

@@ -7,6 +7,13 @@ mod overlays;
 mod pointer;
 mod tabs;
 
+#[cfg(test)]
+pub(crate) use pointer::{
+    AUTOSCROLL_DEADZONE_PX, autoscroll_cursor_style, autoscroll_velocity_px_per_sec,
+};
+#[cfg(test)]
+pub(crate) use tabs::{compute_tab_reorder_target, tab_drop_beyond_strip};
+
 use gpui::{
     Anchor, Context, InteractiveElement, MouseButton, ParentElement, SharedString, Styled, Window,
     anchored, deferred, div, point, prelude::*, px,
@@ -18,7 +25,7 @@ use super::root_view::{RootView, SidebarDrag, Stage};
 
 #[derive(Clone)]
 pub(super) struct TabDrag {
-    pub(super) from: usize,
+    pub(super) tab_id: u64,
     pub(super) name: SharedString,
     pub(super) dirty: bool,
     pub(super) palette: Palette,
@@ -95,6 +102,14 @@ impl gpui::Render for RootView {
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(Self::on_root_middle_mouse_up),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(Self::on_root_middle_mouse_up),
+            )
             .key_context(if self.pending_confirm.is_some() {
                 "ConfirmDialog"
             } else if self.stage == Stage::Settings {
@@ -122,6 +137,9 @@ impl gpui::Render for RootView {
                 row = row.child(self.render_sidebar(window, cx));
             }
             row = row.child(self.render_editor_stage(window, cx));
+            if !collapsed && !settings.top_tab_bar {
+                row = row.child(self.render_sidebar_resize_handle(cx));
+            }
             if collapsed && !settings.top_tab_bar {
                 row = row.child(
                     div()
@@ -130,11 +148,13 @@ impl gpui::Render for RootView {
                         .top_0()
                         .bottom_0()
                         .left_0()
-                        .w(px(7.0))
+                        .w(px(12.0))
                         .cursor_col_resize()
-                        .hover(|s| s.bg(palette.accent.opacity(0.25)))
-                        .tooltip(move |_w, cx| {
-                            crate::ui::tooltip::tip("Drag right to open sidebar", palette, cx)
+                        .hover(|s| s.bg(palette.accent.opacity(0.22)))
+                        .when(settings.tooltips.shows_detailed(), |d| {
+                            d.tooltip(move |_w, cx| {
+                                crate::ui::tooltip::tip("Drag right to open sidebar", palette, cx)
+                            })
                         })
                         .on_mouse_down(
                             MouseButton::Left,
@@ -180,6 +200,104 @@ impl gpui::Render for RootView {
                         .child(self.render_context_menu(menu_state, cx)),
                 )
                 .priority(2),
+            );
+        }
+
+        if let Some(auto) = self.middle_autoscroll
+            && self.stage == Stage::Editor
+        {
+            let allow_h = !settings.word_wrap;
+            let dx = f32::from(auto.cursor.x - auto.anchor.x);
+            let dy = f32::from(auto.cursor.y - auto.anchor.y);
+            let cursor = pointer::autoscroll_cursor_style(dx, dy, allow_h);
+            let mut reticle = div()
+                .absolute()
+                .left(auto.anchor.x - px(14.0))
+                .top(auto.anchor.y - px(14.0))
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded_full()
+                .bg(palette.menu.opacity(0.92))
+                .border_1()
+                .border_color(palette.border)
+                .shadow(crate::ui::tooltip::popover_shadow())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(4.0))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(palette.accent),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .text_size(px(7.0))
+                        .line_height(px(7.0))
+                        .text_color(palette.text_dim)
+                        .child("▲"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(1.0))
+                        .text_size(px(7.0))
+                        .line_height(px(7.0))
+                        .text_color(palette.text_dim)
+                        .child("▼"),
+                );
+            if allow_h {
+                reticle = reticle
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.0))
+                            .text_size(px(7.0))
+                            .line_height(px(7.0))
+                            .text_color(palette.text_dim)
+                            .child("◀"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.0))
+                            .text_size(px(7.0))
+                            .line_height(px(7.0))
+                            .text_color(palette.text_dim)
+                            .child("▶"),
+                    );
+            }
+            root = root.child(
+                div()
+                    .id("middle-autoscroll-overlay")
+                    .absolute()
+                    .inset_0()
+                    .cursor(cursor)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _e, _w, cx| {
+                            v.stop_middle_autoscroll(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|v, _e, _w, cx| {
+                            v.stop_middle_autoscroll(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|v, _e, _w, cx| {
+                            v.stop_middle_autoscroll(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(reticle),
             );
         }
 
