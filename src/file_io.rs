@@ -204,7 +204,7 @@ fn load_file_impl(path: &Path, append_log: bool) -> io::Result<LoadedFile> {
     // external-change check sees the difference and reloads.
     let meta = file.metadata()?;
     memory::ensure_fits(meta.len())?;
-    let mut decoded = codec::decode(file, None)?;
+    let mut decoded = codec::decode_file(file, meta.len(), None)?;
     if append_log {
         append_log_timestamp(&mut decoded.text, &log_timestamp_now());
     }

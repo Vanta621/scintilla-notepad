@@ -3,11 +3,11 @@
 //! middle-click/\u{2715} close, drag reorder).
 
 use gpui::{
-    Context, Div, InteractiveElement, MouseButton, ParentElement, ScrollEvent, SharedString,
-    Stateful, Styled, Window, div, prelude::*, px, svg,
+    Context, Div, DragMoveEvent, InteractiveElement, MouseButton, ParentElement, ScrollEvent,
+    SharedString, Stateful, Styled, Window, canvas, div, prelude::*, px, svg,
 };
 
-use super::super::root_view::{MenuKind, RootView};
+use super::super::root_view::{MenuKind, RootView, SidebarDrag, SidebarResizeDrag};
 use super::TabDrag;
 
 pub(super) const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M19.65 9.66L22.03 10.14L22.03 13.86L19.65 14.34L19.39 15.06L19.06 15.76L20.41 17.78L17.78 20.41L15.76 19.06L15.06 19.39L14.34 19.65L13.86 22.03L10.14 22.03L9.66 19.65L8.94 19.39L8.24 19.06L6.22 20.41L3.59 17.78L4.94 15.76L4.61 15.06L4.35 14.34L1.97 13.86L1.97 10.14L4.35 9.66L4.61 8.94L4.94 8.24L3.59 6.22L6.22 3.59L8.24 4.94L8.94 4.61L9.66 4.35L10.14 1.97L13.86 1.97L14.34 4.35L15.06 4.61L15.76 4.94L17.78 3.59L20.41 6.22L19.06 8.24L19.39 8.94ZM15.4 12a3.4 3.4 0 1 1-6.8 0a3.4 3.4 0 1 1 6.8 0Z"/></svg>"#;
@@ -62,9 +62,28 @@ impl RootView {
                     };
                     v.smooth_scroll_tabs(step, px(0.0), window, cx);
                 }),
-            );
+            )
+            .on_drag_move(cx.listener(
+                |v: &mut RootView, event: &DragMoveEvent<TabDrag>, window, cx| {
+                    let Some(bounds) = v.tab_strip_bounds else {
+                        return;
+                    };
+                    let max_x = v.tabs_scroll_handle.max_offset().x;
+                    if max_x <= px(0.0) {
+                        return;
+                    }
+                    let pos = event.event.position;
+                    let edge = px(44.0);
+                    if pos.x < bounds.left() + edge {
+                        v.smooth_scroll_tabs(px(48.0), px(0.0), window, cx);
+                    } else if pos.x > bounds.right() - edge {
+                        v.smooth_scroll_tabs(px(-48.0), px(0.0), window, cx);
+                    }
+                },
+            ));
         for (idx, (id, name, tip_label, dirty)) in tabs_snapshot.into_iter().enumerate() {
             let is_active = Some(id) == active_id;
+            let drag_name = name.clone();
             let mut chip = div()
                 .id(format!("top-tab-{id}"))
                 .relative()
@@ -99,6 +118,13 @@ impl RootView {
                 })
                 .tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label.clone(), palette, cx))
                 .cursor_pointer()
+                .on_click(cx.listener(move |v: &mut RootView, _e, _w, cx| {
+                    if let Some(pos) = v.tabs.iter().position(|t| t.id == id)
+                        && v.active != pos
+                    {
+                        v.set_active_tab(pos, cx);
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |v: &mut RootView, _e, window, cx| {
@@ -112,14 +138,7 @@ impl RootView {
                 .overflow_hidden()
                 .truncate()
                 .text_size(px(12.0))
-                .child(name)
-                .on_click(cx.listener(move |v: &mut RootView, _e, _w, cx| {
-                    if let Some(pos) = v.tabs.iter().position(|t| t.id == id)
-                        && v.active != pos
-                    {
-                        v.set_active_tab(pos, cx);
-                    }
-                }));
+                .child(name);
             if is_active {
                 title = title.text_color(palette.text);
             } else {
@@ -144,13 +163,20 @@ impl RootView {
                         crate::ui::tooltip::tip_key("Close tab", "Ctrl+W", palette, cx)
                     })
                     .on_click(cx.listener(move |v: &mut RootView, _e, window, cx| {
+                        cx.stop_propagation();
                         v.close_tab_by_id(id, window, cx);
                     })),
             );
             chip = chip
-                .on_drag(TabDrag { from: idx }, |drag, _pos, _w, cx| {
-                    cx.new(|_| drag.clone())
-                })
+                .on_drag(
+                    TabDrag {
+                        from: idx,
+                        name: drag_name,
+                        dirty,
+                        palette,
+                    },
+                    |drag, _pos, _w, cx| cx.new(|_| drag.clone()),
+                )
                 .on_drop(
                     cx.listener(move |v: &mut RootView, drag: &TabDrag, _w, cx| {
                         v.reorder_tab(drag.from, idx, cx);
@@ -210,6 +236,7 @@ impl RootView {
             bar = bar.child(left_btn);
         }
 
+        let strip_entity = cx.entity();
         let mut scroll_shell = div()
             .relative()
             .flex_1()
@@ -217,7 +244,17 @@ impl RootView {
             .flex()
             .flex_row()
             .items_end()
-            .child(chips);
+            .child(chips)
+            .child(
+                canvas(
+                    |bounds, _w, _cx| bounds,
+                    move |bounds, _, _w, cx| {
+                        strip_entity.update(cx, |v, _cx| v.tab_strip_bounds = Some(bounds));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         if can_scroll_left {
             scroll_shell = scroll_shell.child(
                 div()
@@ -344,16 +381,20 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let palette = self.palette;
+        let armed_collapse = matches!(
+            self.sidebar_drag,
+            Some(SidebarDrag::Resize(r)) if r.armed_collapse
+        );
+        let is_resizing = matches!(self.sidebar_drag, Some(SidebarDrag::Resize(_)));
         let mut col = div()
             .id("sidebar-panel")
+            .relative()
             .flex()
             .flex_col()
-            .w(px(268.0))
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
             .bg(palette.panel)
-            .border_r_1()
-            .border_color(palette.border)
             .p_3()
             .gap_2()
             .on_hover(cx.listener(|v, hovered: &bool, _w, cx| {
@@ -415,9 +456,28 @@ impl RootView {
                     }
                     v.smooth_scroll_tabs(px(0.0), delta.y, window, cx);
                 }),
-            );
+            )
+            .on_drag_move(cx.listener(
+                |v: &mut RootView, event: &DragMoveEvent<TabDrag>, window, cx| {
+                    let Some(bounds) = v.tab_strip_bounds else {
+                        return;
+                    };
+                    let max_y = v.tabs_scroll_handle.max_offset().y;
+                    if max_y <= px(0.0) {
+                        return;
+                    }
+                    let pos = event.event.position;
+                    let edge = px(36.0);
+                    if pos.y < bounds.top() + edge {
+                        v.smooth_scroll_tabs(px(0.0), px(42.0), window, cx);
+                    } else if pos.y > bounds.bottom() - edge {
+                        v.smooth_scroll_tabs(px(0.0), px(-42.0), window, cx);
+                    }
+                },
+            ));
         for (idx, (id, name, dirty, preview)) in tabs_snapshot.into_iter().enumerate() {
             let is_active = Some(id) == active_id;
+            let drag_name = name.clone();
             let mut row = div()
                 .id(format!("tab-row-{id}"))
                 .flex_none()
@@ -444,6 +504,13 @@ impl RootView {
                     d.hover(|s| s.bg(palette.card).border_color(palette.border))
                 })
                 .cursor_pointer()
+                .on_click(cx.listener(move |v: &mut RootView, _e, _w, cx| {
+                    if let Some(pos) = v.tabs.iter().position(|t| t.id == id)
+                        && v.active != pos
+                    {
+                        v.set_active_tab(pos, cx);
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(move |v: &mut RootView, _e, window, cx| {
@@ -455,14 +522,7 @@ impl RootView {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_w_0()
-                .on_click(cx.listener(move |v: &mut RootView, _e, _w, cx| {
-                    if let Some(pos) = v.tabs.iter().position(|t| t.id == id)
-                        && v.active != pos
-                    {
-                        v.set_active_tab(pos, cx);
-                    }
-                }));
+                .min_w_0();
             let mut title_row = div().flex().flex_row().items_center().gap_1();
             let mut title = div()
                 .flex_1()
@@ -501,13 +561,20 @@ impl RootView {
                     .child("×")
                     .hover(|s| s.bg(palette.menu).text_color(palette.text))
                     .on_click(cx.listener(move |v: &mut RootView, _e, window, cx| {
+                        cx.stop_propagation();
                         v.close_tab_by_id(id, window, cx);
                     })),
             );
             row = row
-                .on_drag(TabDrag { from: idx }, |drag, _pos, _w, cx| {
-                    cx.new(|_| drag.clone())
-                })
+                .on_drag(
+                    TabDrag {
+                        from: idx,
+                        name: drag_name,
+                        dirty,
+                        palette,
+                    },
+                    |drag, _pos, _w, cx| cx.new(|_| drag.clone()),
+                )
                 .on_drop(
                     cx.listener(move |v: &mut RootView, drag: &TabDrag, _w, cx| {
                         v.reorder_tab(drag.from, idx, cx);
@@ -538,7 +605,27 @@ impl RootView {
                 .child(div().flex_1().min_w_0().child("New tab"))
                 .child(div().flex_none().child("+")),
         );
-        col = col.child(tabs_col);
+        let sidebar_strip_entity = cx.entity();
+        col = col.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(tabs_col)
+                .child(
+                    canvas(
+                        |bounds, _w, _cx| bounds,
+                        move |bounds, _, _w, cx| {
+                            sidebar_strip_entity
+                                .update(cx, |v, _cx| v.tab_strip_bounds = Some(bounds));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        );
 
         col = col.child(
             div()
@@ -573,6 +660,76 @@ impl RootView {
                 )
                 .hover(|s| s.bg(palette.card).text_color(palette.text))
                 .on_click(cx.listener(|v, _e, window, cx| v.open_settings(window, cx))),
+        );
+
+        // Thin 1px visual seam centered inside a 10px interactive hit surface:
+        // drag to resize, drag past left threshold to arm collapse on release,
+        // double-click to reset to default width.
+        let seam_color = if armed_collapse {
+            palette.danger
+        } else if is_resizing {
+            palette.accent
+        } else {
+            palette.border
+        };
+        let seam_w = if armed_collapse || is_resizing {
+            px(2.0)
+        } else {
+            px(1.0)
+        };
+        col = col.child(
+            div()
+                .id("sidebar-resize-edge")
+                .group("sidebar-resize-edge")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(-5.0))
+                .w(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .tooltip(move |_w, cx| {
+                    crate::ui::tooltip::tip(
+                        "Drag to resize · Double-click to reset · Pull left to close",
+                        palette,
+                        cx,
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, event: &gpui::MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        if event.click_count >= 2 {
+                            v.sidebar_drag = None;
+                            v.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
+                            v.update_settings(cx, |s| {
+                                s.sidebar_width = crate::session::DEFAULT_SIDEBAR_WIDTH;
+                            });
+                            cx.notify();
+                            return;
+                        }
+                        let x = f32::from(event.position.x);
+                        v.sidebar_drag = Some(SidebarDrag::Resize(SidebarResizeDrag {
+                            start_width: v.sidebar_width,
+                            start_x: x,
+                            prev_x: x,
+                            armed_collapse: false,
+                        }));
+                        cx.notify();
+                    }),
+                )
+                .child(div().h_full().w(seam_w).bg(seam_color).group_hover(
+                    "sidebar-resize-edge",
+                    |s| {
+                        s.w(px(2.0)).bg(if armed_collapse {
+                            palette.danger
+                        } else {
+                            palette.accent
+                        })
+                    },
+                )),
         );
         col
     }

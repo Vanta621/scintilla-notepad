@@ -8,26 +8,58 @@ mod pointer;
 mod tabs;
 
 use gpui::{
-    Anchor, Context, InteractiveElement, MouseButton, ParentElement, Styled, Window, anchored,
-    deferred, div, point, prelude::*, px,
+    Anchor, Context, InteractiveElement, MouseButton, ParentElement, SharedString, Styled, Window,
+    anchored, deferred, div, point, prelude::*, px,
 };
 
-use super::root_view::{RootView, Stage};
+use crate::theme::Palette;
+
+use super::root_view::{RootView, SidebarDrag, Stage};
 
 #[derive(Clone)]
 pub(super) struct TabDrag {
     pub(super) from: usize,
+    pub(super) name: SharedString,
+    pub(super) dirty: bool,
+    pub(super) palette: Palette,
 }
 
 impl gpui::Render for TabDrag {
     fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(gpui::black().opacity(0.7))
-            .text_color(gpui::white())
-            .child("tab")
+        let p = self.palette;
+        let mut pill = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .h(px(32.0))
+            .max_w(px(220.0))
+            .rounded(px(7.0))
+            .bg(p.active_card)
+            .border_1()
+            .border_color(p.accent.opacity(0.85))
+            .shadow(crate::ui::tooltip::popover_shadow())
+            .text_size(px(12.0))
+            .text_color(p.text);
+        if self.dirty {
+            pill = pill.child(
+                div()
+                    .flex_none()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(p.accent),
+            );
+        }
+        pill.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .truncate()
+                .child(self.name.clone()),
+        )
     }
 }
 
@@ -85,11 +117,35 @@ impl gpui::Render for RootView {
         let main = if self.stage == Stage::Settings {
             self.render_settings(cx)
         } else {
-            let mut row = div().flex().flex_row().flex_1().min_h_0();
+            let mut row = div().relative().flex().flex_row().flex_1().min_h_0();
             if !collapsed && !settings.top_tab_bar {
                 row = row.child(self.render_sidebar(window, cx));
             }
             row = row.child(self.render_editor_stage(window, cx));
+            if collapsed && !settings.top_tab_bar {
+                row = row.child(
+                    div()
+                        .id("sidebar-pull-edge")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(7.0))
+                        .cursor_col_resize()
+                        .hover(|s| s.bg(palette.accent.opacity(0.25)))
+                        .tooltip(move |_w, cx| {
+                            crate::ui::tooltip::tip("Drag right to open sidebar", palette, cx)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, _e, _w, cx| {
+                                v.sidebar_drag = Some(SidebarDrag::PullOpen);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
             row
         };
         root = root.child(main);

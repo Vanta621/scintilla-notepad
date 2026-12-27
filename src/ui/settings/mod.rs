@@ -5,7 +5,8 @@ mod license;
 mod widgets;
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, Styled, div, prelude::*, px,
+    Context, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, Styled, canvas, div,
+    prelude::*, px,
 };
 
 use crate::file_io::{Encoding, LineEnding};
@@ -23,20 +24,30 @@ impl RootView {
         let palette = self.palette;
         let settings = self.settings();
 
-        let section_title = |text: &str| {
-            div()
-                .mt(px(14.0))
-                .mb(px(8.0))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
+        let section_title = |text: &str, first: bool| {
+            let mut d = div()
+                .mb(px(4.0))
+                .text_size(px(16.0))
+                .font_weight(FontWeight::BOLD)
                 .text_color(palette.text)
-                .child(text.to_owned())
+                .child(text.to_owned());
+            if !first {
+                d = d
+                    .mt(px(16.0))
+                    .pt(px(14.0))
+                    .border_t_1()
+                    .border_color(palette.border.opacity(0.65));
+            } else {
+                d = d.mt(px(4.0));
+            }
+            d
         };
         let sub_label = |text: &str| {
             div()
                 .mt(px(6.0))
-                .mb(px(8.0))
-                .text_size(px(12.0))
+                .mb(px(4.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_dim)
                 .child(text.to_owned())
         };
@@ -47,17 +58,19 @@ impl RootView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(palette.bg)
-            .p_4()
-            .gap_3();
+            .bg(palette.bg);
 
         // Header: Back + title.
         col = col.child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_3()
+                .px_4()
+                .pt_4()
+                .pb_3()
                 .child(
                     div()
                         .id("settings-back")
@@ -79,7 +92,12 @@ impl RootView {
                             cx.notify();
                         })),
                 )
-                .child(div().text_size(px(18.0)).child("Settings"))
+                .child(
+                    div()
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Settings"),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
@@ -91,10 +109,18 @@ impl RootView {
         // A readable inner column: on wide windows the rows would
         // otherwise stretch edge to edge and the toggle pills drift far
         // from their labels.
-        let mut body = div().flex().flex_col().gap_4().w_full().max_w(px(720.0));
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .max_w(px(720.0))
+            .px_4()
+            .pt_1()
+            .pb(px(32.0));
 
-        // Language — decomposed into Spell Check and Auto-Correct.
-        body = body.child(section_title("Spell Check"));
+        // Language & Proofing — decomposed into Spell Check and Auto-Correct.
+        body = body.child(section_title("Language & Proofing", true));
         body = body.child(
             div()
                 .text_size(px(11.0))
@@ -346,7 +372,7 @@ impl RootView {
         body = body.child(spell_sub);
 
         // Auto-Correct — strictly gated on Spell Check.
-        body = body.child(section_title("Auto-Correct"));
+        body = body.child(sub_label("AUTO-CORRECT"));
         let ac_master_gate =
             (!settings.spellcheck).then_some("Turn on Spell Check to enable Auto-Correct");
         body = body.child(toggle_row_with_disabled(
@@ -425,7 +451,7 @@ impl RootView {
         body = body.child(ac_sub);
 
         // Session & recent.
-        body = body.child(section_title("Session & recent files"));
+        body = body.child(section_title("Session & recent files", false));
         body = body.child(toggle_row(
             "set-remember",
             "Remember open tabs and unsaved work",
@@ -460,7 +486,7 @@ impl RootView {
         ));
 
         // Opening files.
-        body = body.child(section_title("Opening files"));
+        body = body.child(section_title("Opening files", false));
         body = body.child(segmented_row(
             "open-mode",
             &[
@@ -489,7 +515,7 @@ impl RootView {
         ));
 
         // New tab defaults.
-        body = body.child(section_title("New tab defaults"));
+        body = body.child(section_title("New tab defaults", false));
         body = body.child(sub_label("Encoding"));
         let encoding_buttons: Vec<(&str, &str, bool)> = Encoding::all()
             .iter()
@@ -524,7 +550,7 @@ impl RootView {
         ));
 
         // Editing.
-        body = body.child(section_title("Editing"));
+        body = body.child(section_title("Editing", false));
         body = body.child(toggle_row(
             "set-wrap",
             "Word wrap",
@@ -562,7 +588,7 @@ impl RootView {
         ));
 
         // Layout.
-        body = body.child(section_title("Layout"));
+        body = body.child(section_title("Layout", false));
         body = body.child(sub_label("Tab bar"));
         body = body.child(segmented_row(
             "tab-bar",
@@ -586,7 +612,7 @@ impl RootView {
         ));
 
         // Font.
-        body = body.child(section_title("Font"));
+        body = body.child(section_title("Font", false));
         let families = {
             let s = crate::ui::lock_shared(&self.shared);
             s.font_families()
@@ -726,50 +752,123 @@ impl RootView {
             cx,
         ));
 
-        // Size: stepper plus common presets, no parse-the-typing loop.
+        // Size: interactive range slider (click/drag), wheel step, fine -/+
+        // buttons (Shift+click for ±4 pt), and quick presets.
         body = body.child(sub_label("Size"));
         let size = settings.font_size;
-        let step =
-            |id: &'static str, label: &'static str, delta: f32, cx: &mut Context<RootView>| {
+        let step = |id: &'static str,
+                    label: &'static str,
+                    delta: f32,
+                    cx: &mut Context<RootView>| {
+            div()
+                .id(id)
+                .flex_none()
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.menu))
+                .tooltip(move |_w, cx| {
+                    crate::ui::tooltip::tip("Click for ±1 pt · Shift+click for ±4 pt", palette, cx)
+                })
+                .child(label)
+                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                    let cur = v.settings().font_size;
+                    let mult = if e.modifiers().shift { 4.0 } else { 1.0 };
+                    v.update_settings(cx, |s| s.font_size = (cur + delta * mult).clamp(6.0, 72.0));
+                    v.reset_scroll_row_skip();
+                    v.clamp_scroll(Some(w), cx);
+                    cx.notify();
+                }))
+        };
+        let slider_ratio = ((size - 8.0) / (72.0 - 8.0)).clamp(0.0, 1.0);
+        let slider_entity = cx.entity();
+        let slider_track = div()
+            .id("font-size-slider")
+            .relative()
+            .flex_1()
+            .min_w(px(140.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    v.font_size_dragging = true;
+                    if let Some(bounds) = v.font_size_slider_bounds {
+                        v.apply_font_size_from_slider_x(e.position.x, bounds, w, cx);
+                    }
+                }),
+            )
+            .child(
+                // Full track rail
                 div()
-                    .id(id)
-                    .flex_none()
-                    .w(px(30.0))
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .bg(palette.card)
-                    .border_1()
-                    .border_color(palette.border)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.menu))
-                    .child(label)
-                    .on_click(cx.listener(move |v, _e, w, cx| {
-                        let cur = v.settings().font_size;
-                        v.update_settings(cx, |s| s.font_size = (cur + delta).clamp(6.0, 72.0));
-                        v.reset_scroll_row_skip();
-                        v.clamp_scroll(Some(w), cx);
-                        cx.notify();
-                    }))
-            };
-        let mut size_row = div()
+                    .relative()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(palette.border)
+                    .child(
+                        // Filled accent portion
+                        div()
+                            .h_full()
+                            .w(gpui::relative(slider_ratio))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    ),
+            )
+            .child(
+                // Thumb aligned to ratio
+                div()
+                    .absolute()
+                    .top(px(7.0))
+                    .left(gpui::relative(slider_ratio))
+                    .ml(px(-7.0))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(palette.accent)
+                    .border_2()
+                    .border_color(palette.bg),
+            )
+            .child(
+                canvas(
+                    |bounds, _w, _cx| bounds,
+                    move |bounds, _, _w, cx| {
+                        slider_entity.update(cx, |v, _cx| v.font_size_slider_bounds = Some(bounds));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let size_controls = div()
+            .id("font-size-controls")
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap_3()
             .child(step("font-size-minus", "−", -1.0, cx))
+            .child(slider_track)
+            .child(step("font-size-plus", "+", 1.0, cx))
             .child(
                 div()
-                    .w(px(56.0))
-                    .text_center()
+                    .flex_none()
+                    .w(px(48.0))
+                    .text_right()
                     .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .child(format!("{} pt", size as i32)),
-            )
-            .child(step("font-size-plus", "+", 1.0, cx))
-            .child(div().flex_1());
-        for preset in [10.0_f32, 12.0, 14.0, 16.0, 18.0, 24.0] {
+            );
+        let mut preset_row = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        for preset in [9.0_f32, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 24.0, 32.0] {
             let selected = (size - preset).abs() < 0.01;
             let label = format!("{}", preset as i32);
             let mut chip = div()
@@ -798,9 +897,16 @@ impl RootView {
                     .border_color(palette.border)
                     .text_color(palette.text_dim)
             };
-            size_row = size_row.child(chip);
+            preset_row = preset_row.child(chip);
         }
-        body = body.child(size_row);
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(size_controls)
+                .child(preset_row),
+        );
 
         // Live preview.
         let mut preview = div()
@@ -821,7 +927,7 @@ impl RootView {
         body = body.child(preview);
 
         // Appearance.
-        body = body.child(section_title("Appearance"));
+        body = body.child(section_title("Appearance", false));
         body = body.child(sub_label("Palette"));
         let style_buttons: Vec<(&str, &str, bool)> = ThemeStyle::all()
             .iter()
@@ -896,7 +1002,7 @@ impl RootView {
         ));
 
         // About.
-        body = body.child(section_title("About"));
+        body = body.child(section_title("About", false));
         let about_card = div()
             .flex()
             .flex_col()

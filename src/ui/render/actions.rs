@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui::{App, ClipboardItem, Context, Div, Entity, InteractiveElement, Window};
 
-use super::super::root_view::{MenuKind, Nav, RootView, Stage};
+use super::super::root_view::{Banner, MenuKind, Nav, RootView, Stage};
 use super::super::text_field::TextField;
 use super::super::*;
 
@@ -290,10 +290,27 @@ impl RootView {
     }
     fn do_copy(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else { return };
-        let text = tab.buffer.selected_text();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let byte_len = tab.buffer.selected_byte_len();
+        if byte_len == 0 {
+            return;
         }
+        let rope = tab.buffer.selected_rope();
+        // Writing to Windows CF_UNICODETEXT needs ~1x UTF-8 String + ~2x
+        // UTF-16 HGLOBAL (~3x selection bytes). Guard huge copies against OOM
+        // while still keeping the zero-copy Rope ready for in-app paste.
+        if byte_len >= 64 * 1024 * 1024
+            && let Err(e) = crate::memory::ensure_fits((byte_len as u64).saturating_mul(3))
+        {
+            self.internal_clipboard = Some((clipboard_sequence_number(), rope));
+            self.banner = Some(Banner::Error(format!(
+                "Selection too large for Windows clipboard; copied for in-app paste only ({e})"
+            )));
+            cx.notify();
+            return;
+        }
+        let text = rope.to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.internal_clipboard = Some((clipboard_sequence_number(), rope));
     }
     pub(super) fn act_copy(&mut self, _: &CopyEdit, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(field) = self.focused_field(w, cx) {
@@ -308,6 +325,18 @@ impl RootView {
         }
         if let Some(field) = self.focused_field(window, cx) {
             field.update(cx, |f, cx| f.do_paste(window, cx));
+            return;
+        }
+        let seq = clipboard_sequence_number();
+        if let Some((saved_seq, rope)) = &self.internal_clipboard
+            && *saved_seq == seq
+            && (seq != 0 || cfg!(not(windows)))
+        {
+            let rope = rope.clone();
+            if let Some(tab) = self.active_tab_mut() {
+                tab.buffer.insert_rope(rope);
+            }
+            self.after_edit(window, cx, "");
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
@@ -873,4 +902,16 @@ impl RootView {
     fn nav_select_doc_end(&mut self, _: &SelectDocEnd, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Nav::DocEnd, true, w, cx);
     }
+}
+
+#[cfg(windows)]
+fn clipboard_sequence_number() -> u32 {
+    // SAFETY: `GetClipboardSequenceNumber` is a stateless kernel counter read
+    // with no pointer arguments or preconditions.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence_number() -> u32 {
+    0
 }

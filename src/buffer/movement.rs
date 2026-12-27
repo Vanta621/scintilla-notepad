@@ -46,6 +46,24 @@ impl EditorBuffer {
         self.slice_chars(self.selection())
     }
 
+    /// Selected range as a structurally shared `Rope` (`O(1)` for whole-doc,
+    /// `O(log N)` for large partial selections).
+    pub fn selected_rope(&self) -> ropey::Rope {
+        let (s, e) = self.selection();
+        super::undo::extract_rope_range(&self.rope, s, e)
+    }
+
+    /// Byte length of the active selection in `O(log N)` without allocating.
+    pub fn selected_byte_len(&self) -> usize {
+        let (s, e) = self.selection();
+        if s >= e {
+            return 0;
+        }
+        let sb = self.rope.char_to_byte(s);
+        let eb = self.rope.char_to_byte(e);
+        eb.saturating_sub(sb)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.anchor != self.head
     }

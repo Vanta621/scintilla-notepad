@@ -163,6 +163,9 @@ pub struct Settings {
     pub zoom: f32,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Width of the left sidebar panel in logical pixels.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
     /// Tabs along the top instead of the left sidebar panel.
     #[serde(default = "default_true")]
     pub top_tab_bar: bool,
@@ -178,6 +181,14 @@ pub struct Settings {
     /// files have no such key and get the classic Notepad defaults.
     #[serde(default)]
     pub page_setup: PageSetupSettings,
+}
+
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 268.0;
+pub const SIDEBAR_WIDTH_MIN: f32 = 180.0;
+pub const SIDEBAR_WIDTH_MAX: f32 = 480.0;
+
+fn default_sidebar_width() -> f32 {
+    DEFAULT_SIDEBAR_WIDTH
 }
 
 fn default_font_style() -> String {
@@ -214,6 +225,7 @@ impl Default for Settings {
             theme_style: ThemeStyle::System,
             zoom: default_zoom(),
             sidebar_collapsed: false,
+            sidebar_width: default_sidebar_width(),
             top_tab_bar: true,
             recent_enabled: true,
             default_encoding: default_encoding(),

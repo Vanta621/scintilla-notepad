@@ -5,13 +5,16 @@
 //! In-memory text always uses `\n`; the original line ending is reported
 //! on decode and written back on encode.
 
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use ropey::{Rope, RopeBuilder};
 
 use crate::file_io::{Encoding, LineEnding};
 
 const CHUNK_BYTES: usize = 1024 * 1024;
+/// Files at or above this size decode UTF-8 stripes across CPU cores.
+const PARALLEL_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
@@ -53,6 +56,178 @@ fn bom(encoding: Encoding) -> &'static [u8] {
 /// silent re-decode as something else (D7).
 pub fn decode(reader: impl Read, declared: Option<Encoding>) -> io::Result<Decoded> {
     decode_chunked(reader, declared, CHUNK_BYTES)
+}
+
+/// Decode a seekable file, automatically parallelising large UTF-8 / UTF-8-BOM
+/// files (>= 16 MiB) across CPU cores using positioned chunked reads so peak
+/// scratch RAM stays bounded (`workers * 1 MiB`) while saturating RAM/SSD bandwidth.
+pub fn decode_file(mut file: File, len: u64, declared: Option<Encoding>) -> io::Result<Decoded> {
+    if len < PARALLEL_THRESHOLD_BYTES {
+        return decode(file, declared);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    if workers <= 1 {
+        return decode(file, declared);
+    }
+    let mut head = [0u8; 4];
+    let head_n = read_at_buf(&file, 0, &mut head)?;
+    let encoding = declared.unwrap_or_else(|| detect_encoding(&head[..head_n]));
+    if matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+        file.seek(SeekFrom::Start(0))?;
+        return decode(file, declared);
+    }
+    let bom_bytes = bom(encoding);
+    let body_start = if head[..head_n].starts_with(bom_bytes) {
+        bom_bytes.len() as u64
+    } else {
+        0
+    };
+    decode_utf8_file_parallel(&file, body_start, len, encoding, workers, CHUNK_BYTES)
+}
+
+#[cfg(windows)]
+fn read_at_buf(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn read_at_buf(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// Align a candidate cut offset forward past any UTF-8 continuation bytes
+/// (`10xxxxxx`) and past the `\n` of a `\r\n` pair so no worker stripe ever
+/// splits a UTF-8 codepoint or a CRLF sequence.
+fn align_utf8_cut(file: &File, mut pos: u64, end: u64) -> io::Result<u64> {
+    if pos >= end {
+        return Ok(end);
+    }
+    let mut probe = [0u8; 4];
+    let n = read_at_buf(file, pos, &mut probe)?;
+    let mut advance = 0usize;
+    while advance < n && advance < 3 && (probe[advance] & 0xC0) == 0x80 {
+        advance += 1;
+    }
+    pos = (pos + advance as u64).min(end);
+    if pos > 0 && pos < end {
+        let mut pair = [0u8; 2];
+        if read_at_buf(file, pos - 1, &mut pair)? == 2 && pair == *b"\r\n" {
+            pos += 1;
+        }
+    }
+    Ok(pos.min(end))
+}
+
+fn decode_utf8_file_parallel(
+    file: &File,
+    body_start: u64,
+    len: u64,
+    encoding: Encoding,
+    workers: usize,
+    chunk_bytes: usize,
+) -> io::Result<Decoded> {
+    let body_len = len.saturating_sub(body_start);
+    let stripe = (body_len / workers as u64).max(1);
+    let mut cuts = Vec::with_capacity(workers + 1);
+    cuts.push(body_start);
+    for i in 1..workers {
+        let raw = body_start + stripe * i as u64;
+        let aligned = align_utf8_cut(file, raw, len)?;
+        if aligned > *cuts.last().unwrap_or(&body_start) && aligned < len {
+            cuts.push(aligned);
+        }
+    }
+    cuts.push(len);
+
+    let ranges: Vec<(u64, u64)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+    let results: Vec<io::Result<(Rope, Option<LineEnding>)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|(start, end)| {
+                s.spawn(move || -> io::Result<(Rope, Option<LineEnding>)> {
+                    let mut buf = vec![0u8; chunk_bytes];
+                    let mut offset = start;
+                    let mut carry = 0usize;
+                    let mut sink = LfSink::default();
+                    let mut consumed = (start - body_start) as usize;
+                    while offset < end || carry > 0 {
+                        let remaining = (end - offset) as usize;
+                        let to_read = remaining.min(buf.len() - carry);
+                        let got = if to_read > 0 {
+                            read_at_buf(file, offset, &mut buf[carry..carry + to_read])?
+                        } else {
+                            0
+                        };
+                        offset += got as u64;
+                        let filled = carry + got;
+                        let at_eof = offset >= end || got == 0;
+                        let used = push_utf8(&buf[..filled], at_eof, consumed, &mut sink)?;
+                        consumed += used;
+                        carry = filled - used;
+                        if carry > 0 {
+                            buf.copy_within(used..filled, 0);
+                        }
+                        if at_eof && carry == 0 {
+                            break;
+                        }
+                    }
+                    Ok(sink.finish_opt())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("parallel decode worker panicked")))
+            })
+            .collect()
+    });
+
+    let mut total = Rope::new();
+    let mut detected_eol: Option<LineEnding> = None;
+    for res in results {
+        let (sub, eol) = res?;
+        if detected_eol.is_none() {
+            detected_eol = eol;
+        }
+        total.append(sub);
+    }
+    Ok(Decoded {
+        text: total,
+        encoding,
+        eol: detected_eol.unwrap_or(LineEnding::Crlf),
+    })
 }
 
 /// `chunk_bytes` must be at least 4, the longest encoded character.
@@ -243,12 +418,17 @@ impl LfSink {
         self.builder.append(&self.scratch);
     }
 
-    fn finish(mut self) -> (Rope, LineEnding) {
+    fn finish(self) -> (Rope, LineEnding) {
+        let (rope, eol) = self.finish_opt();
+        (rope, eol.unwrap_or(LineEnding::Crlf))
+    }
+
+    fn finish_opt(mut self) -> (Rope, Option<LineEnding>) {
         if self.pending_cr {
             self.eol.get_or_insert(LineEnding::Lf);
             self.builder.append("\n");
         }
-        (self.builder.finish(), self.eol.unwrap_or(LineEnding::Crlf))
+        (self.builder.finish(), self.eol)
     }
 }
 
@@ -375,5 +555,37 @@ mod tests {
         // A character cut off by the end of the file is an error too.
         let err = decode_chunked(&"ab漢".as_bytes()[..4], None, 4).expect_err("truncated");
         assert!(err.to_string().contains("incomplete"), "message: {err}");
+    }
+
+    #[test]
+    fn parallel_utf8_decode_matches_sequential_across_multibyte_and_crlf_cuts() {
+        let mut raw = String::new();
+        for i in 0..400 {
+            raw.push_str(&format!("line-{i}: 漢é🙂 café\r\n"));
+        }
+        let dir =
+            std::env::temp_dir().join(format!("scintilla-parallel-codec-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.txt");
+        let bytes = encoded(&raw, Encoding::Utf8Bom, LineEnding::Lf);
+        std::fs::write(&path, &bytes).expect("write sample");
+
+        let seq = decode(&bytes[..], None).expect("sequential decode");
+        let file = File::open(&path).expect("open sample");
+        for workers in [2usize, 3, 4, 6, 8] {
+            let par = decode_utf8_file_parallel(
+                &file,
+                UTF8_BOM.len() as u64,
+                bytes.len() as u64,
+                Encoding::Utf8Bom,
+                workers,
+                64,
+            )
+            .expect("parallel decode");
+            assert_eq!(par.text, seq.text, "mismatch at workers={workers}");
+            assert_eq!(par.encoding, seq.encoding);
+            assert_eq!(par.eol, seq.eol);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

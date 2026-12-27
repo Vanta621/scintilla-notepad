@@ -1,6 +1,6 @@
 //! Text mutations, IME composition updates, word/line deletions, and replace-all.
 
-use ropey::Rope;
+use ropey::{Rope, RopeBuilder};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::EditorBuffer;
@@ -9,6 +9,40 @@ use super::undo::{Change, Edit, EditTxn, GroupKind};
 /// The in-memory line ending is always `\n`.
 pub(crate) fn to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Single-pass streaming `\r\n` / `\r` → `\n` normalization straight into a
+/// `Rope`, avoiding intermediate full-document `String` copies on large pastes.
+pub(crate) fn rope_from_str_lf(text: &str) -> Rope {
+    if !text.as_bytes().contains(&b'\r') {
+        return Rope::from_str(text);
+    }
+    let mut builder = RopeBuilder::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i > start {
+                builder.append(&text[start..i]);
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                // Skip `\r`; the following `\n` stays as the start of the next chunk.
+                start = i + 1;
+                i += 2;
+            } else {
+                builder.append("\n");
+                start = i + 1;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        builder.append(&text[start..]);
+    }
+    builder.finish()
 }
 
 impl EditorBuffer {
@@ -23,11 +57,16 @@ impl EditorBuffer {
     }
 
     /// Insert text as a single undo step (paste, IME commit, etc.).
-    /// Line endings are normalised to `\n`.
+    /// Line endings are normalised to `\n` in a single streaming pass.
     pub fn insert_text(&mut self, text: &str) {
-        let normalised = to_lf(text);
+        self.insert_rope(rope_from_str_lf(text));
+    }
+
+    /// Insert an already LF-normalised `Rope` as a single undo step with
+    /// structural sharing (zero-copy for large in-app pastes).
+    pub fn insert_rope(&mut self, rope: Rope) {
         let sel = self.selection();
-        self.replace_range_grouped(sel, &normalised, GroupKind::Paste);
+        self.replace_range_rope_grouped(sel, rope, GroupKind::Paste);
         self.last_group = None;
         self.marked = None;
     }

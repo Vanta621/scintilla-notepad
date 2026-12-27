@@ -41,6 +41,20 @@ pub struct ScrollbarDrag {
     pub grab_offset_px: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidebarResizeDrag {
+    pub start_width: f32,
+    pub start_x: f32,
+    pub prev_x: f32,
+    pub armed_collapse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SidebarDrag {
+    Resize(SidebarResizeDrag),
+    PullOpen,
+}
+
 #[derive(Clone)]
 pub enum SaveCompletion {
     CloseTabs(Vec<u64>),
@@ -353,6 +367,14 @@ pub struct RootView {
     pub closed_tabs: Vec<TabInit>,
     pub active: usize,
     pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub sidebar_drag: Option<SidebarDrag>,
+    pub tab_strip_bounds: Option<Bounds<gpui::Pixels>>,
+    pub font_size_slider_bounds: Option<Bounds<gpui::Pixels>>,
+    pub font_size_dragging: bool,
+    /// Zero-copy internal clipboard keyed by OS clipboard sequence number
+    /// (so in-app Ctrl+C -> Ctrl+V on huge selections is O(log N) / <1ms).
+    pub internal_clipboard: Option<(u32, ropey::Rope)>,
     pub always_on_top: bool,
     pub zoom: f32,
     pub stage: Stage,
@@ -507,6 +529,15 @@ impl RootView {
             closed_tabs: Vec::new(),
             active,
             sidebar_collapsed: spec.sidebar_collapsed,
+            sidebar_width: settings.sidebar_width.clamp(
+                crate::session::SIDEBAR_WIDTH_MIN,
+                crate::session::SIDEBAR_WIDTH_MAX,
+            ),
+            sidebar_drag: None,
+            tab_strip_bounds: None,
+            font_size_slider_bounds: None,
+            font_size_dragging: false,
+            internal_clipboard: None,
             always_on_top: false,
             zoom: spec.zoom.clamp(0.5, 4.0),
             stage: Stage::Editor,

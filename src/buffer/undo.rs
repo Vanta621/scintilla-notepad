@@ -45,6 +45,30 @@ pub(super) struct EditTxn {
     pub(super) version_after: u64,
 }
 
+/// Extracts `[s..e)` as a `Rope` while preserving structural sharing for
+/// large ranges (`O(1)` for whole-document, `O(log N)` via `split_off`
+/// for large slices), avoiding multi-gigabyte copies on huge edits.
+pub(super) fn extract_rope_range(rope: &Rope, s: usize, e: usize) -> Rope {
+    let len = rope.len_chars();
+    let s = s.min(len);
+    let e = e.min(len).max(s);
+    if s == e {
+        return Rope::new();
+    }
+    if s == 0 && e == len {
+        return rope.clone();
+    }
+    if e - s > INLINE_INSERT_BYTES {
+        let mut copy = rope.clone();
+        if e < len {
+            let _ = copy.split_off(e);
+        }
+        if s > 0 { copy.split_off(s) } else { copy }
+    } else {
+        Rope::from(rope.slice(s..e))
+    }
+}
+
 /// Inserts up to this size go in as text; larger ones are joined as
 /// shared rope nodes.
 const INLINE_INSERT_BYTES: usize = 4096;
@@ -105,6 +129,18 @@ impl EditorBuffer {
         text: &str,
         group: GroupKind,
     ) {
+        self.replace_range_rope_grouped(range, Rope::from_str(text), group);
+    }
+
+    /// Rope-native core replace: avoids copying large removed or inserted
+    /// ranges into `String`s. Whole-document deletes/replaces over
+    /// `INLINE_INSERT_BYTES` use `Edit::Swap` (`O(1)` structural sharing).
+    pub(super) fn replace_range_rope_grouped(
+        &mut self,
+        range: (usize, usize),
+        inserted: Rope,
+        group: GroupKind,
+    ) {
         // Clamp both ends into the document: a stale range from an IME
         // or marked-text caller whose start lies past the (possibly
         // shrunk) end must collapse to the end, never reach the rope
@@ -115,22 +151,48 @@ impl EditorBuffer {
         // No-op replacement: record no undo transaction and keep the redo
         // stack. Callers (insert_text, ime_replace_inner) still clear or
         // re-apply the marked range and cursor after this call.
-        if s == e && text.is_empty() {
+        if s == e && inserted.len_chars() == 0 {
             return;
         }
         // Any edit invalidates an in-flight composition; the IME path
         // re-marks explicitly right after if it is a composition update.
         self.marked = None;
-        let change = Change {
-            start: s,
-            removed: Rope::from(self.rope.slice(s..e)),
-            inserted: Rope::from_str(text),
-        };
         let before = (self.anchor, self.head);
-        let after_pos = s + change.inserted.len_chars();
-
+        let after_pos = s + inserted.len_chars();
         let version_before = self.version;
         let version_after = self.alloc_version();
+
+        // Fast path: whole-document delete/replace on large buffers uses
+        // O(1) structural swap instead of scanning/removing every node.
+        if s == 0 && e == len && len > INLINE_INSERT_BYTES {
+            let old = self.rope.clone();
+            let after_rope = inserted.clone();
+            self.swap_rope(inserted);
+            self.undo_stack.push(EditTxn {
+                edit: Edit::Swap {
+                    before: old,
+                    after: after_rope,
+                },
+                sel_before: before,
+                sel_after: (after_pos, after_pos),
+                group,
+                version_before,
+                version_after,
+            });
+            self.version = version_after;
+            self.redo_stack.clear();
+            self.anchor = after_pos;
+            self.head = after_pos;
+            self.preferred_x = None;
+            self.last_group = None;
+            return;
+        }
+
+        let change = Change {
+            start: s,
+            removed: extract_rope_range(&self.rope, s, e),
+            inserted,
+        };
         self.splice(s, e - s, &change.inserted);
         // Merge into the previous transaction when the edit continues it.
         if self.try_merge(&change, group, after_pos) {

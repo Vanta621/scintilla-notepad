@@ -6,7 +6,9 @@ use gpui::{
 };
 
 use super::super::editor::ScrollbarAxis;
-use super::super::root_view::{ContextMenu, RootView, ScrollbarDrag, SpellTarget, Stage};
+use super::super::root_view::{
+    ContextMenu, RootView, ScrollbarDrag, SidebarDrag, SidebarResizeDrag, SpellTarget, Stage,
+};
 
 impl RootView {
     pub(super) fn on_editor_mouse_down(
@@ -240,6 +242,25 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.pointer_pos = Some(event.position);
+        if self.font_size_dragging {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.font_size_dragging = false;
+                cx.notify();
+                return;
+            }
+            if let Some(bounds) = self.font_size_slider_bounds {
+                self.apply_font_size_from_slider_x(event.position.x, bounds, window, cx);
+            }
+            return;
+        }
+        if self.sidebar_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_sidebar_drag(cx);
+                return;
+            }
+            self.update_sidebar_drag(f32::from(event.position.x), window, cx);
+            return;
+        }
         if self.stage != Stage::Editor {
             if self.scrollbar_drag.take().is_some() || self.scrollbar_hover.take().is_some() {
                 cx.notify();
@@ -390,7 +411,115 @@ impl RootView {
         self.pointer_pos = None;
         self.is_selecting = false;
         self.drag_word = None;
+        if self.font_size_dragging {
+            self.font_size_dragging = false;
+            cx.notify();
+        }
+        if self.sidebar_drag.is_some() {
+            self.finish_sidebar_drag(cx);
+        }
         if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_sidebar_drag(&mut self, x: f32, window: &Window, cx: &mut Context<Self>) {
+        const SIDEBAR_TIGHT_MIN: f32 = 152.0;
+        const COLLAPSE_ARM_X: f32 = 118.0;
+        const COLLAPSE_DISARM_X: f32 = 138.0;
+        const PULL_OPEN_X: f32 = 118.0;
+
+        let max_w = (f32::from(window.viewport_size().width) * 0.45).clamp(
+            crate::session::SIDEBAR_WIDTH_MIN,
+            crate::session::SIDEBAR_WIDTH_MAX,
+        );
+
+        match self.sidebar_drag.as_mut() {
+            Some(SidebarDrag::Resize(rail)) => {
+                let moving_left = x < rail.prev_x;
+                rail.prev_x = x;
+                let desired =
+                    (rail.start_width + (x - rail.start_x)).clamp(SIDEBAR_TIGHT_MIN, max_w);
+                if moving_left && x < COLLAPSE_ARM_X {
+                    rail.armed_collapse = true;
+                    self.sidebar_width = SIDEBAR_TIGHT_MIN;
+                } else if x >= COLLAPSE_DISARM_X {
+                    rail.armed_collapse = false;
+                    self.sidebar_width = desired.max(crate::session::SIDEBAR_WIDTH_MIN);
+                } else if rail.armed_collapse {
+                    self.sidebar_width = SIDEBAR_TIGHT_MIN;
+                } else {
+                    self.sidebar_width = desired;
+                }
+                cx.notify();
+            }
+            Some(SidebarDrag::PullOpen) if x >= PULL_OPEN_X => {
+                let width = x.clamp(crate::session::SIDEBAR_WIDTH_MIN, max_w);
+                self.sidebar_collapsed = false;
+                self.sidebar_width = width;
+                self.sidebar_drag = Some(SidebarDrag::Resize(SidebarResizeDrag {
+                    start_width: width,
+                    start_x: x,
+                    prev_x: x,
+                    armed_collapse: false,
+                }));
+                self.update_settings(cx, |s| {
+                    s.sidebar_collapsed = false;
+                    s.sidebar_width = width;
+                });
+                cx.notify();
+            }
+            Some(SidebarDrag::PullOpen) | None => {}
+        }
+    }
+
+    pub(crate) fn finish_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        match drag {
+            SidebarDrag::Resize(rail) => {
+                if rail.armed_collapse {
+                    let restored = rail.start_width.clamp(
+                        crate::session::SIDEBAR_WIDTH_MIN,
+                        crate::session::SIDEBAR_WIDTH_MAX,
+                    );
+                    self.sidebar_width = restored;
+                    self.sidebar_collapsed = true;
+                    self.update_settings(cx, |s| {
+                        s.sidebar_width = restored;
+                        s.sidebar_collapsed = true;
+                    });
+                } else {
+                    let clamped = self.sidebar_width.clamp(
+                        crate::session::SIDEBAR_WIDTH_MIN,
+                        crate::session::SIDEBAR_WIDTH_MAX,
+                    );
+                    self.sidebar_width = clamped;
+                    self.update_settings(cx, |s| s.sidebar_width = clamped);
+                }
+                cx.notify();
+            }
+            SidebarDrag::PullOpen => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn apply_font_size_from_slider_x(
+        &mut self,
+        pointer_x: gpui::Pixels,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let w = f32::from(bounds.size.width).max(1.0);
+        let ratio = ((f32::from(pointer_x - bounds.left())) / w).clamp(0.0, 1.0);
+        let next = (8.0 + ratio * (72.0 - 8.0)).round().clamp(6.0, 72.0);
+        if (self.settings().font_size - next).abs() > 0.01 {
+            self.update_settings(cx, |s| s.font_size = next);
+            self.reset_scroll_row_skip();
+            self.clamp_scroll(Some(window), cx);
             cx.notify();
         }
     }
