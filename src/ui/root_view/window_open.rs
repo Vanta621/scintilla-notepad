@@ -16,6 +16,15 @@ use super::super::SharedHandle;
 use super::{RootView, Tab, TabInit, WindowSpec};
 
 pub fn open_window_from_paths(shared: &SharedHandle, paths: Vec<PathBuf>, cx: &mut App) {
+    open_window_from_paths_with_warning(shared, paths, None, cx);
+}
+
+pub fn open_window_from_paths_with_warning(
+    shared: &SharedHandle,
+    paths: Vec<PathBuf>,
+    warning: Option<String>,
+    cx: &mut App,
+) {
     let shared_bg = shared.clone();
     cx.spawn(async move |async_cx| {
         let results = async_cx
@@ -129,14 +138,20 @@ pub fn open_window_from_paths(shared: &SharedHandle, paths: Vec<PathBuf>, cx: &m
                 });
             }
             // One banner line: the first failure plus how many others
-            // failed in the same batch, instead of hiding them.
-            let initial_error = errors.split_first().map(|(first, rest)| {
+            // failed in the same batch, instead of hiding them. Preserve any
+            // carried-over session restore warning alongside file-open errors.
+            let file_error = errors.split_first().map(|(first, rest)| {
                 if rest.is_empty() {
                     first.clone()
                 } else {
                     format!("{first} (+{} more)", rest.len())
                 }
             });
+            let initial_error = match (warning, file_error) {
+                (Some(w), Some(e)) => Some(format!("{w} {e}")),
+                (Some(w), None) => Some(w),
+                (None, e) => e,
+            };
             if !tabs.is_empty() || initial_error.is_some() {
                 let zoom = crate::ui::lock_shared(&shared_bg).settings.zoom;
                 let (bounds, maximized) = last_window_bounds(&shared_bg, cx);

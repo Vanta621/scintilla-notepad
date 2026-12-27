@@ -8,7 +8,10 @@ mod session_tick;
 mod tabs_io;
 mod window_open;
 
-pub use window_open::{open_app_window, open_app_window_with_tab, open_window_from_paths};
+pub use window_open::{
+    open_app_window, open_app_window_with_tab, open_window_from_paths,
+    open_window_from_paths_with_warning,
+};
 
 #[cfg(test)]
 mod tests;

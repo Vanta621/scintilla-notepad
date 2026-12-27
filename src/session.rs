@@ -753,8 +753,9 @@ impl SessionStore {
         }
         self.ensure_dirs()?;
 
-        // Record every slot file referenced by the current on-disk manifest so
-        // we never overwrite an in-use slot before the new manifest lands.
+        // Record every slot file referenced by the current on-disk manifest and
+        // any uncopied protected slots so we never overwrite or prune them.
+        let protected = self.load_protected_slots();
         let live_old_files: HashSet<String> = fs::read_to_string(self.manifest_path())
             .ok()
             .and_then(|t| serde_json::from_str::<SessionManifest>(&t).ok())
@@ -789,7 +790,8 @@ impl SessionStore {
                     let chosen = if let Some(existing) = reused {
                         existing
                     } else {
-                        let fresh = self.next_unique_slot_name(&live_old_files, &current);
+                        let fresh =
+                            self.next_unique_slot_name(&live_old_files, &protected, &current);
                         let path = self.session_dir().join(&fresh);
                         if let Err(err) = write_atomic(&path, |out| {
                             codec::encode(out, text, Encoding::Utf8, LineEnding::Lf).map(drop)
@@ -824,10 +826,11 @@ impl SessionStore {
         }
 
         // Manifest landed atomically: now prune previously referenced or old
-        // CoW slot files that are no longer referenced.
+        // CoW slot files that are no longer referenced, NEVER touching files
+        // listed in `protected-slots.json` until they are copied or restored.
         let dir = self.session_dir();
         for old_file in &live_old_files {
-            if !current.contains_key(old_file) {
+            if !current.contains_key(old_file) && !protected.contains(old_file) {
                 let _ = fs::remove_file(dir.join(old_file));
             }
         }
@@ -837,6 +840,7 @@ impl SessionStore {
                 if name.starts_with("slot-")
                     && name.ends_with(".txt")
                     && !current.contains_key(&name)
+                    && !protected.contains(&name)
                 {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -852,6 +856,7 @@ impl SessionStore {
     fn next_unique_slot_name(
         &self,
         live_old_files: &std::collections::HashSet<String>,
+        protected: &std::collections::BTreeSet<String>,
         current: &HashMap<String, Rope>,
     ) -> String {
         static SLOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -863,6 +868,7 @@ impl SessionStore {
             let seq = SLOT_SEQ.fetch_add(1, Ordering::SeqCst);
             let name = format!("slot-{pid}-{epoch_ms}-{seq}.txt");
             if !live_old_files.contains(&name)
+                && !protected.contains(&name)
                 && !current.contains_key(&name)
                 && !self.session_dir().join(&name).exists()
             {
@@ -871,10 +877,92 @@ impl SessionStore {
         }
     }
 
-    /// Back up `manifest.json` and any existing `.txt` slot files in `session/`
-    /// into a dedicated `<prefix>-<ts>` folder so subsequent saves cannot
-    /// overwrite or prune unrecovered work.
-    fn backup_session_dir(&self, prefix: &str) -> Option<PathBuf> {
+    fn protected_slots_path(&self) -> PathBuf {
+        self.session_dir().join("protected-slots.json")
+    }
+
+    fn load_protected_slots(&self) -> std::collections::BTreeSet<String> {
+        let Ok(text) = fs::read_to_string(self.protected_slots_path()) else {
+            return std::collections::BTreeSet::new();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    fn save_protected_slots(&self, slots: &std::collections::BTreeSet<String>) {
+        let path = self.protected_slots_path();
+        if slots.is_empty() {
+            let _ = fs::remove_file(path);
+        } else {
+            let _ = write_json_atomic(&path, slots);
+        }
+    }
+
+    fn record_protected_slots(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut protected = self.load_protected_slots();
+        let mut changed = false;
+        for name in names {
+            if protected.insert(name.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_protected_slots(&protected);
+        }
+    }
+
+    fn unprotect_slots(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let mut protected = self.load_protected_slots();
+        let mut changed = false;
+        for name in names {
+            if protected.remove(name) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_protected_slots(&protected);
+        }
+    }
+
+    /// Retry backing up any previously uncopied protected slots once their
+    /// lock clears; remove a filename from `protected-slots.json` only after
+    /// `fs::copy` succeeds (or the file is no longer on disk).
+    fn try_backup_protected_slots(&self) {
+        let protected = self.load_protected_slots();
+        if protected.is_empty() {
+            return;
+        }
+        let dir = self.session_dir();
+        let Some(backup_dir) = self.create_unique_backup_dir("recovered") else {
+            return;
+        };
+        let mut remaining = std::collections::BTreeSet::new();
+        let mut copied_any = false;
+        for name in protected {
+            let src = dir.join(&name);
+            if !src.exists() {
+                continue;
+            }
+            match fs::copy(&src, backup_dir.join(&name)) {
+                Ok(_) => copied_any = true,
+                Err(_) => {
+                    remaining.insert(name);
+                }
+            }
+        }
+        if !copied_any {
+            let _ = fs::remove_dir(&backup_dir);
+        }
+        self.save_protected_slots(&remaining);
+    }
+
+    fn create_unique_backup_dir(&self, prefix: &str) -> Option<PathBuf> {
+        static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = self.session_dir();
         if !dir.exists() {
             return None;
@@ -882,23 +970,106 @@ impl SessionStore {
         let epoch_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let backup_dir = dir.join(format!("{prefix}-{epoch_ms}"));
-        if fs::create_dir(&backup_dir).is_err() {
-            return None;
+        for attempt in 0..8u64 {
+            let candidate = if attempt == 0 {
+                dir.join(format!("{prefix}-{epoch_ms}"))
+            } else {
+                let seq = BACKUP_SEQ.fetch_add(1, Ordering::SeqCst);
+                dir.join(format!("{prefix}-{epoch_ms}-{seq}"))
+            };
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Some(candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
         }
+        None
+    }
+
+    /// Back up `manifest.json` and any existing `.txt` slot files in `session/`
+    /// into a dedicated `<prefix>-<ts>` folder. Any file that exists on disk
+    /// (or is in `failed_files`) and cannot be copied is recorded in
+    /// `protected-slots.json` so future saves never prune it until copied or
+    /// restored.
+    fn backup_session_dir(&self, prefix: &str, failed_files: &[String]) -> BackupOutcome {
+        use std::collections::BTreeSet;
+        let dir = self.session_dir();
+        if !dir.exists() {
+            return BackupOutcome {
+                dir: None,
+                uncopied: Vec::new(),
+            };
+        }
+        let mut targets: BTreeSet<String> = BTreeSet::new();
         let manifest_path = self.manifest_path();
         if manifest_path.is_file() {
-            let _ = fs::copy(&manifest_path, backup_dir.join("manifest.json"));
+            targets.insert("manifest.json".to_owned());
         }
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("txt") {
-                    let _ = fs::copy(&path, backup_dir.join(entry.file_name()));
+                    targets.insert(entry.file_name().to_string_lossy().into_owned());
                 }
             }
         }
-        Some(backup_dir)
+        for name in failed_files {
+            if dir.join(name).is_file() {
+                targets.insert(name.clone());
+            }
+        }
+
+        let Some(backup_dir) = self.create_unique_backup_dir(prefix) else {
+            let uncopied: Vec<String> = targets.into_iter().collect();
+            self.record_protected_slots(&uncopied);
+            return BackupOutcome {
+                dir: None,
+                uncopied,
+            };
+        };
+
+        let mut uncopied = Vec::new();
+        let mut copied = Vec::new();
+        for name in targets {
+            let src = dir.join(&name);
+            match fs::copy(&src, backup_dir.join(&name)) {
+                Ok(_) => copied.push(name),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => uncopied.push(name),
+            }
+        }
+        if !copied.is_empty() {
+            self.unprotect_slots(&copied);
+        }
+        if !uncopied.is_empty() {
+            self.record_protected_slots(&uncopied);
+        }
+        if copied.is_empty() {
+            let _ = fs::remove_dir(&backup_dir);
+            return BackupOutcome {
+                dir: None,
+                uncopied,
+            };
+        }
+        BackupOutcome {
+            dir: Some(backup_dir),
+            uncopied,
+        }
+    }
+
+    fn format_backup_suffix(&self, outcome: &BackupOutcome) -> String {
+        if outcome.uncopied.is_empty()
+            && let Some(dir) = &outcome.dir
+        {
+            format!(" Backed up to {}.", dir.display())
+        } else if !outcome.uncopied.is_empty() {
+            format!(
+                " Locked session files could not be copied; originals were kept in {}.",
+                self.session_dir().display()
+            )
+        } else {
+            String::new()
+        }
     }
 
     /// Load the manifest plus each tab's restored snapshot slot with retry and
@@ -908,19 +1079,21 @@ impl SessionStore {
     ///   failure on a referenced slot, retries briefly, copies `session/` to a
     ///   backup folder before any future save can prune it, and returns a
     ///   user-facing warning for the startup banner.
+    /// - Any slot that fails to copy during backup is persisted in
+    ///   `protected-slots.json` and never pruned until copied or restored.
     pub fn load_session_checked(&self) -> SessionLoadResult {
         let manifest_path = self.manifest_path();
         let text = match retry_io(3, Duration::from_millis(25), || {
             fs::read_to_string(&manifest_path)
         }) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return SessionLoadResult::Empty,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.try_backup_protected_slots();
+                return SessionLoadResult::Empty;
+            }
             Err(e) => {
-                let backup = self.backup_session_dir("corrupt");
-                let suffix = backup
-                    .as_ref()
-                    .map(|p| format!(" Backed up to {}.", p.display()))
-                    .unwrap_or_default();
+                let backup = self.backup_session_dir("corrupt", &["manifest.json".to_owned()]);
+                let suffix = self.format_backup_suffix(&backup);
                 return SessionLoadResult::Failed {
                     warning: format!("Could not read saved session ({e}).{suffix}"),
                 };
@@ -929,18 +1102,16 @@ impl SessionStore {
         let manifest: SessionManifest = match serde_json::from_str(&text) {
             Ok(m) => m,
             Err(e) => {
-                let backup = self.backup_session_dir("corrupt");
-                let suffix = backup
-                    .as_ref()
-                    .map(|p| format!(" Backed up to {}.", p.display()))
-                    .unwrap_or_default();
+                let backup = self.backup_session_dir("corrupt", &["manifest.json".to_owned()]);
+                let suffix = self.format_backup_suffix(&backup);
                 return SessionLoadResult::Failed {
                     warning: format!("Saved session manifest was unreadable ({e}).{suffix}"),
                 };
             }
         };
         let mut buffers = Vec::new();
-        let mut failed_slots = 0usize;
+        let mut failed_slot_names: Vec<String> = Vec::new();
+        let mut restored_slot_names: Vec<String> = Vec::new();
         for window in &manifest.windows {
             for tab in &window.tabs {
                 let content = match tab.snapshot_file.as_ref() {
@@ -951,9 +1122,12 @@ impl SessionStore {
                             let file = fs::File::open(&slot_path)?;
                             codec::decode(file, Some(Encoding::Utf8))
                         }) {
-                            Ok(decoded) => Some(decoded.text),
+                            Ok(decoded) => {
+                                restored_slot_names.push(f.clone());
+                                Some(decoded.text)
+                            }
                             Err(_) => {
-                                failed_slots += 1;
+                                failed_slot_names.push(f.clone());
                                 None
                             }
                         }
@@ -962,19 +1136,20 @@ impl SessionStore {
                 buffers.push(content);
             }
         }
-        let warning = if failed_slots > 0 {
-            let backup = self.backup_session_dir("partial");
-            let suffix = backup
-                .as_ref()
-                .map(|p| format!(" Backed up to {}.", p.display()))
-                .unwrap_or_default();
-            let noun = if failed_slots == 1 {
+        if !restored_slot_names.is_empty() {
+            self.unprotect_slots(&restored_slot_names);
+        }
+        let warning = if !failed_slot_names.is_empty() {
+            let backup = self.backup_session_dir("partial", &failed_slot_names);
+            let suffix = self.format_backup_suffix(&backup);
+            let noun = if failed_slot_names.len() == 1 {
                 "1 unsaved tab snapshot"
             } else {
                 "some unsaved tab snapshots"
             };
             Some(format!("Could not restore {noun}.{suffix}"))
         } else {
+            self.try_backup_protected_slots();
             None
         };
         SessionLoadResult::Loaded {
@@ -1012,10 +1187,12 @@ impl SessionStore {
         self.last_save_generation
             .store(generation, Ordering::SeqCst);
         written.clear();
+        let protected = self.load_protected_slots();
         // Delete manifest.json first so a crash partway through cannot leave
         // a manifest pointing at deleted slot files.
         let manifest_path = self.manifest_path();
-        if let Err(err) = fs::remove_file(&manifest_path)
+        if !protected.contains("manifest.json")
+            && let Err(err) = fs::remove_file(&manifest_path)
             && err.kind() != io::ErrorKind::NotFound
         {
             return Err(err);
@@ -1026,12 +1203,21 @@ impl SessionStore {
                 let entry = entry?;
                 let path = entry.path();
                 if path.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == "protected-slots.json" || protected.contains(&name) {
+                        continue;
+                    }
                     let _ = fs::remove_file(path);
                 }
             }
         }
         Ok(())
     }
+}
+
+struct BackupOutcome {
+    dir: Option<PathBuf>,
+    uncopied: Vec<String>,
 }
 
 /// A single fresh untitled window manifest (session-restore OFF path).
@@ -1685,5 +1871,107 @@ mod tests {
             "still intact"
         );
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_slot_copy_failure_persists_protection_across_restart_and_honest_banner() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_config("locked-slot-protected");
+        let store = SessionStore::new(dir.clone());
+        let initial_manifest = SessionManifest {
+            windows: vec![WindowSnap {
+                tabs: vec![TabSnap {
+                    path: None,
+                    snapshot_file: Some("slot-locked.txt".to_owned()),
+                    encoding: Encoding::Utf8.label().to_owned(),
+                    eol: LineEnding::Lf.label().to_owned(),
+                    cursor: 0,
+                    scroll_line: 0,
+                }],
+                active: 0,
+                sidebar_collapsed: false,
+                bounds: None,
+                maximized: false,
+                zoom: 1.0,
+            }],
+        };
+        store
+            .save_session(
+                &initial_manifest,
+                &[Rope::from_str("precious unsaved note")],
+            )
+            .expect("seed initial session");
+        let saved_manifest: SessionManifest = serde_json::from_str(
+            &fs::read_to_string(store.manifest_path()).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let slot_name = saved_manifest.windows[0].tabs[0]
+            .snapshot_file
+            .clone()
+            .expect("slot name");
+        let slot_path = store.session_dir().join(&slot_name);
+
+        // Hold an exclusive lock (share_mode = 0) so both open and fs::copy fail.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&slot_path)
+            .expect("lock slot exclusively");
+
+        match store.load_session_checked() {
+            SessionLoadResult::Loaded { slots, warning, .. } => {
+                assert!(slots[0].is_none(), "locked slot could not be read");
+                let w = warning.expect("must return warning");
+                assert!(
+                    !w.to_ascii_lowercase().contains("backed up"),
+                    "banner must not claim 'Backed up' when copy failed: {w}"
+                );
+            }
+            _ => panic!("expected Loaded with warning"),
+        }
+        assert!(
+            store.load_protected_slots().contains(&slot_name),
+            "uncopied slot must be persisted in protected-slots.json"
+        );
+
+        // Simulate lock release + app restart with a fresh SessionStore and a new save
+        // that drops the old tab completely.
+        drop(lock_handle);
+        let restarted = SessionStore::new(dir.clone());
+        restarted
+            .save_session(&fresh_manifest(), &[Rope::from_str("brand new tab")])
+            .expect("save new session after restart");
+
+        // The previously locked slot must NOT have been pruned across the restart.
+        assert!(
+            slot_path.exists(),
+            "protected slot must not be pruned by later saves even after restart"
+        );
+        assert_eq!(
+            fs::read_to_string(&slot_path).expect("read preserved slot"),
+            "precious unsaved note"
+        );
+
+        // Once the lock is gone, the next load_session_checked copies it into
+        // recovered-* and clears protected-slots.json.
+        let _ = restarted.load_session_checked();
+        assert!(
+            restarted.load_protected_slots().is_empty(),
+            "protected list clears once the slot has been copied to recovery backup"
+        );
+        let recovered = fs::read_dir(restarted.session_dir())
+            .expect("read_dir")
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("recovered-"))
+            .expect("recovered backup folder created")
+            .path();
+        assert_eq!(
+            fs::read_to_string(recovered.join(&slot_name)).expect("read recovered copy"),
+            "precious unsaved note"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

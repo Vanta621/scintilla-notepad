@@ -21,7 +21,7 @@ use scintilla_notepad::session::{
 };
 use scintilla_notepad::spellcheck::SpellService;
 use scintilla_notepad::ui::root_view::{
-    RootView, TabInit, WindowSpec, open_app_window, open_window_from_paths,
+    RootView, TabInit, WindowSpec, open_app_window, open_window_from_paths_with_warning,
 };
 use scintilla_notepad::ui::*;
 
@@ -317,6 +317,39 @@ fn specs_from_session(store: &SessionStore) -> Vec<WindowSpec> {
     specs_from_session_checked(store).0
 }
 
+/// Drop restored windows that hold only pristine empty untitled tabs when
+/// CLI files are being opened, while carrying over any restore warning from
+/// dropped windows (or a failed manifest load) to a surviving window — or
+/// returning it so the newly opened CLI file window can show it.
+fn prune_empty_restored_specs(
+    specs: &mut Vec<WindowSpec>,
+    mut pending_warning: Option<String>,
+) -> Option<String> {
+    for spec in specs.iter_mut() {
+        spec.tabs.retain(|tab| {
+            tab.path.is_some() || tab.text.len_bytes() > 0 || tab.saved_text.len_bytes() > 0
+        });
+        spec.active = spec.active.min(spec.tabs.len().saturating_sub(1));
+    }
+    specs.retain_mut(|spec| {
+        if spec.tabs.is_empty() {
+            if pending_warning.is_none() {
+                pending_warning = spec.initial_error.take();
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(first) = specs.first_mut()
+        && first.initial_error.is_none()
+        && let Some(warning) = pending_warning.take()
+    {
+        first.initial_error = Some(warning);
+    }
+    pending_warning
+}
+
 fn tabs_len(window: &WindowSnap) -> usize {
     window.tabs.len().saturating_sub(1)
 }
@@ -579,7 +612,7 @@ fn main() {
     // below, never instead of the restored ones -- otherwise the first
     // session tick after launch overwrites the manifest with only the
     // file window and every restored tab disappears.
-    let (mut initial_specs, session_warning) = if settings.remember_session {
+    let (mut initial_specs, mut pending_warning) = if settings.remember_session {
         specs_from_session_checked(&store)
     } else {
         (Vec::new(), None)
@@ -593,25 +626,19 @@ fn main() {
     }
     if initial_specs.is_empty() && cli.files.is_empty() {
         let mut fresh = RootView::fresh_untitled_spec(&shared, None);
-        fresh.initial_error = session_warning;
+        fresh.initial_error = pending_warning.take();
         initial_specs = vec![fresh];
-    } else if let Some(warning) = session_warning
-        && let Some(first) = initial_specs.first_mut()
+    } else if let Some(first) = initial_specs.first_mut()
         && first.initial_error.is_none()
+        && let Some(warning) = pending_warning.take()
     {
         first.initial_error = Some(warning);
     }
     if !cli.files.is_empty() {
         // A restored window holding only pristine empty untitled tabs
-        // is noise next to the file window being opened; drop it.
-        // Untitled tabs with any text are real work and stay.
-        for spec in &mut initial_specs {
-            spec.tabs.retain(|tab| {
-                tab.path.is_some() || tab.text.len_bytes() > 0 || tab.saved_text.len_bytes() > 0
-            });
-            spec.active = spec.active.min(spec.tabs.len().saturating_sub(1));
-        }
-        initial_specs.retain(|spec| !spec.tabs.is_empty());
+        // is noise next to the file window being opened; drop it, but
+        // carry any restore warning onto a window that stays.
+        pending_warning = prune_empty_restored_specs(&mut initial_specs, pending_warning);
     }
 
     // Files already open in the restored session must not be opened
@@ -682,9 +709,9 @@ fn main() {
             open_app_window(cx, &shared, spec);
         }
         if !files_to_open.is_empty() {
-            // open_window_from_paths already opens a new window;
+            // open_window_from_paths_with_warning already opens a new window;
             // --new-window must not add a second, blank one.
-            open_window_from_paths(&shared, files_to_open, cx);
+            open_window_from_paths_with_warning(&shared, files_to_open, pending_warning, cx);
         }
         cx.activate(true);
     });
@@ -943,5 +970,76 @@ mod tests {
         assert_eq!(cli.files, vec![PathBuf::from("a.txt")]);
         let cli = parse_cli_from([r"--config-dir=C:\cfg2"].map(str::to_owned));
         assert_eq!(cli.config_dir, Some(PathBuf::from(r"C:\cfg2")));
+    }
+
+    #[test]
+    fn cli_file_launch_preserves_restore_warning_when_empty_windows_are_dropped() {
+        let empty_tab = || TabInit {
+            path: None,
+            text: Rope::new(),
+            saved_text: Rope::new(),
+            encoding: Encoding::Utf8,
+            eol: LineEnding::Crlf,
+            saved_encoding: Encoding::Utf8,
+            saved_eol: LineEnding::Crlf,
+            cursor: 0,
+            scroll_line: 0,
+            disk_modified: None,
+            disk_len: 0,
+        };
+        let real_tab = TabInit {
+            path: Some(PathBuf::from(r"C:\notes.txt")),
+            text: Rope::from_str("hello"),
+            saved_text: Rope::from_str("hello"),
+            ..empty_tab()
+        };
+
+        // Case 1: window 0 (empty untitled, carrying warning) is dropped; window 1 stays
+        // and must inherit the warning.
+        let mut specs = vec![
+            WindowSpec {
+                tabs: vec![empty_tab()],
+                active: 0,
+                sidebar_collapsed: false,
+                zoom: 1.0,
+                bounds: None,
+                maximized: false,
+                initial_error: Some("Could not restore 1 unsaved tab snapshot.".to_owned()),
+            },
+            WindowSpec {
+                tabs: vec![real_tab],
+                active: 0,
+                sidebar_collapsed: false,
+                zoom: 1.0,
+                bounds: None,
+                maximized: false,
+                initial_error: None,
+            },
+        ];
+        let remaining = prune_empty_restored_specs(&mut specs, None);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].initial_error.as_deref(),
+            Some("Could not restore 1 unsaved tab snapshot.")
+        );
+        assert!(remaining.is_none());
+
+        // Case 2: only window is an empty untitled tab carrying the warning -> dropped;
+        // warning is returned so the newly opened CLI file window displays it.
+        let mut only_empty = vec![WindowSpec {
+            tabs: vec![empty_tab()],
+            active: 0,
+            sidebar_collapsed: false,
+            zoom: 1.0,
+            bounds: None,
+            maximized: false,
+            initial_error: Some("Could not restore 1 unsaved tab snapshot.".to_owned()),
+        }];
+        let carried = prune_empty_restored_specs(&mut only_empty, None);
+        assert!(only_empty.is_empty());
+        assert_eq!(
+            carried.as_deref(),
+            Some("Could not restore 1 unsaved tab snapshot.")
+        );
     }
 }
