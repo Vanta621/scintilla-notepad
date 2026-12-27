@@ -207,6 +207,7 @@ impl RootView {
                 },
             )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_editor_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_editor_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_editor_mouse_down))
             .on_scroll(cx.listener(Self::on_editor_scroll))
             .on_drop::<gpui::ExternalPaths>(cx.listener(

@@ -341,3 +341,100 @@ fn middle_autoscroll_velocity_and_cursor_follow_deadzone_and_direction() {
     assert!(fast > slow * 5.0);
     assert_eq!(capped, 9000.0);
 }
+
+#[gpui::test]
+fn middle_click_on_editor_starts_autoscroll_scrolls_and_dismisses(cx: &mut gpui::TestAppContext) {
+    let long_doc: String = (0..180)
+        .map(|i| format!("line {i:03} — middle click autoscroll verification text\n"))
+        .collect();
+    let (root, cx) = setup_root_view_with_text(cx, long_doc);
+
+    let bounds = cx
+        .read_entity(&root, |view, _cx| view.layout.as_ref().map(|l| l.bounds))
+        .expect("editor layout must exist after draw");
+    let anchor = point(
+        bounds.left() + bounds.size.width * 0.5,
+        bounds.top() + bounds.size.height * 0.5,
+    );
+
+    // 1. Middle-click down on editor-surface must engage autoscroll.
+    cx.simulate_mouse_down(
+        anchor,
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    assert!(
+        cx.read_entity(&root, |view, _cx| view.middle_autoscroll.is_some()),
+        "middle-click on editor surface must start middle_autoscroll"
+    );
+
+    // 2. Release without dragging keeps click-to-lock active.
+    cx.simulate_mouse_up(
+        anchor,
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    assert!(
+        cx.read_entity(&root, |view, _cx| view.middle_autoscroll.is_some()),
+        "middle-release inside deadzone must keep autoscroll locked"
+    );
+
+    // 3. Moving pointer well below the anchor and stepping frames scrolls the document.
+    let before = cx.read_entity(&root, |view, _cx| {
+        (
+            view.tabs[view.active].scroll_line,
+            view.tabs[view.active].scroll_y_px,
+        )
+    });
+    let below = point(anchor.x, anchor.y + px(140.0));
+    cx.simulate_mouse_move(below, None, gpui::Modifiers::default());
+    for _ in 0..16 {
+        cx.update(|window, cx| {
+            let ran = window.simulate_next_frame(cx);
+            assert!(
+                ran > 0,
+                "autoscroll must keep scheduling next-frame callbacks"
+            );
+        });
+    }
+    let after = cx.read_entity(&root, |view, _cx| {
+        (
+            view.tabs[view.active].scroll_line,
+            view.tabs[view.active].scroll_y_px,
+        )
+    });
+    assert!(
+        after.0 > before.0 || after.1 > before.1,
+        "moving below middle-click anchor must scroll editor down ({before:?} -> {after:?})"
+    );
+
+    // 4. Clicking dismisses autoscroll cleanly.
+    cx.simulate_mouse_down(below, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(
+        cx.read_entity(&root, |view, _cx| view.middle_autoscroll.is_none()),
+        "clicking while autoscroll is active must dismiss it"
+    );
+
+    // 5. Hold-and-drag middle button past deadzone, then release, dismisses on release.
+    cx.simulate_mouse_down(
+        anchor,
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        below,
+        Some(gpui::MouseButton::Middle),
+        gpui::Modifiers::default(),
+    );
+    assert!(
+        cx.read_entity(&root, |view, _cx| {
+            view.middle_autoscroll.is_some_and(|s| s.dragged)
+        }),
+        "dragging with middle button held past deadzone must mark dragged=true"
+    );
+    cx.simulate_mouse_up(below, gpui::MouseButton::Middle, gpui::Modifiers::default());
+    assert!(
+        cx.read_entity(&root, |view, _cx| view.middle_autoscroll.is_none()),
+        "releasing middle button after hold-drag must end autoscroll"
+    );
+}

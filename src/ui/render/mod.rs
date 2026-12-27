@@ -15,8 +15,8 @@ pub(crate) use pointer::{
 pub(crate) use tabs::{compute_tab_reorder_target, tab_drop_beyond_strip};
 
 use gpui::{
-    Anchor, Context, InteractiveElement, MouseButton, ParentElement, SharedString, Styled, Window,
-    anchored, deferred, div, point, prelude::*, px,
+    Anchor, Context, InteractiveElement, MouseButton, ParentElement, PathBuilder, SharedString,
+    Styled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, size,
 };
 
 use crate::theme::Palette;
@@ -210,66 +210,98 @@ impl gpui::Render for RootView {
             let dx = f32::from(auto.cursor.x - auto.anchor.x);
             let dy = f32::from(auto.cursor.y - auto.anchor.y);
             let cursor = pointer::autoscroll_cursor_style(dx, dy, allow_h);
-            let mut reticle = div()
+            let (vx, vy) = pointer::autoscroll_velocity_px_per_sec(dx, dy, allow_h);
+            let reticle = div()
                 .absolute()
                 .left(auto.anchor.x - px(14.0))
                 .top(auto.anchor.y - px(14.0))
                 .w(px(28.0))
                 .h(px(28.0))
                 .rounded_full()
-                .bg(palette.menu.opacity(0.92))
+                .bg(palette.menu.opacity(0.94))
                 .border_1()
                 .border_color(palette.border)
                 .shadow(crate::ui::tooltip::popover_shadow())
-                .flex()
-                .items_center()
-                .justify_center()
                 .child(
-                    div()
-                        .w(px(4.0))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(palette.accent),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(1.0))
-                        .text_size(px(7.0))
-                        .line_height(px(7.0))
-                        .text_color(palette.text_dim)
-                        .child("▲"),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(1.0))
-                        .text_size(px(7.0))
-                        .line_height(px(7.0))
-                        .text_color(palette.text_dim)
-                        .child("▼"),
-                );
-            if allow_h {
-                reticle = reticle
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(2.0))
-                            .text_size(px(7.0))
-                            .line_height(px(7.0))
-                            .text_color(palette.text_dim)
-                            .child("◀"),
+                    canvas(
+                        |_bounds, _window, _cx| (),
+                        move |bounds, (), window, _cx| {
+                            let cx_pt = bounds.origin.x + bounds.size.width * 0.5;
+                            let cy_pt = bounds.origin.y + bounds.size.height * 0.5;
+                            let idle = gpui::Hsla::from(palette.text_dim).opacity(0.72);
+                            let active = gpui::Hsla::from(palette.accent);
+
+                            let paint_tri =
+                                |window: &mut Window,
+                                 a: gpui::Point<gpui::Pixels>,
+                                 b: gpui::Point<gpui::Pixels>,
+                                 c: gpui::Point<gpui::Pixels>,
+                                 color: gpui::Hsla| {
+                                    let mut pb = PathBuilder::fill();
+                                    pb.move_to(a);
+                                    pb.line_to(b);
+                                    pb.line_to(c);
+                                    pb.close();
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                };
+
+                            // Up chevron
+                            paint_tri(
+                                window,
+                                point(cx_pt, cy_pt - px(10.0)),
+                                point(cx_pt - px(3.5), cy_pt - px(6.0)),
+                                point(cx_pt + px(3.5), cy_pt - px(6.0)),
+                                if vy < 0.0 { active } else { idle },
+                            );
+                            // Down chevron
+                            paint_tri(
+                                window,
+                                point(cx_pt, cy_pt + px(10.0)),
+                                point(cx_pt - px(3.5), cy_pt + px(6.0)),
+                                point(cx_pt + px(3.5), cy_pt + px(6.0)),
+                                if vy > 0.0 { active } else { idle },
+                            );
+                            if allow_h {
+                                // Left chevron
+                                paint_tri(
+                                    window,
+                                    point(cx_pt - px(10.0), cy_pt),
+                                    point(cx_pt - px(6.0), cy_pt - px(3.5)),
+                                    point(cx_pt - px(6.0), cy_pt + px(3.5)),
+                                    if vx < 0.0 { active } else { idle },
+                                );
+                                // Right chevron
+                                paint_tri(
+                                    window,
+                                    point(cx_pt + px(10.0), cy_pt),
+                                    point(cx_pt + px(6.0), cy_pt - px(3.5)),
+                                    point(cx_pt + px(6.0), cy_pt + px(3.5)),
+                                    if vx > 0.0 { active } else { idle },
+                                );
+                            }
+                            // Center anchor dot
+                            let dot_r = px(2.0);
+                            let dot_color: gpui::Hsla = if vx != 0.0 || vy != 0.0 {
+                                active
+                            } else {
+                                gpui::Hsla::from(palette.text).opacity(0.85)
+                            };
+                            window.paint_quad(
+                                fill(
+                                    gpui::Bounds::new(
+                                        point(cx_pt - dot_r, cy_pt - dot_r),
+                                        size(dot_r * 2.0, dot_r * 2.0),
+                                    ),
+                                    dot_color,
+                                )
+                                .corner_radii(dot_r),
+                            );
+                        },
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(2.0))
-                            .text_size(px(7.0))
-                            .line_height(px(7.0))
-                            .text_color(palette.text_dim)
-                            .child("▶"),
-                    );
-            }
+                    .size_full(),
+                );
             root = root.child(
                 div()
                     .id("middle-autoscroll-overlay")
