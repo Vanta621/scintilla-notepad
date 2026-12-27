@@ -268,20 +268,21 @@ fn merge_files_into_spec(
 }
 
 fn specs_from_session(store: &SessionStore) -> Vec<WindowSpec> {
-    let Some((manifest, buffers)) = store.load_session() else {
+    let Some((manifest, slots)) = store.load_session_slots() else {
         return Vec::new();
     };
-    let mut buffer_iter = buffers.into_iter();
+    let mut slot_iter = slots.into_iter();
     let mut specs = Vec::new();
     for window in &manifest.windows {
         let mut tabs = Vec::new();
         for tab in &window.tabs {
-            let text = buffer_iter.next().unwrap_or_default();
-            // Clean file tabs whose snapshot is empty but which have a
-            // path: prefer the disk content (snapshot may legitimately
-            // be the whole file too — both are the same when clean).
-            let mut init = tab_init_from_snap(tab, text);
-            if init.path.is_some() && init.text.len_bytes() == 0 {
+            let slot = slot_iter.next().flatten();
+            // Restore from snapshot whenever the slot file was read (even if
+            // 0 bytes — an intentionally emptied dirty file). Clean tabs
+            // (`snapshot_file: None`) or missing/unreadable slots fall back
+            // to disk content.
+            let mut init = tab_init_from_snap(tab, slot.clone().unwrap_or_default());
+            if slot.is_none() && init.path.is_some() {
                 init.text = init.saved_text.clone();
             }
             tabs.push(init);
@@ -716,6 +717,35 @@ mod tests {
             specs[0].tabs[0].text, "on disk",
             "clean tab restores from the real file, not the stale slot"
         );
+
+        // Intentionally emptied dirty file tab: has a 0-byte snapshot slot,
+        // so it must restore empty rather than reverting to disk contents.
+        let dirty_empty = SessionManifest {
+            windows: vec![WindowSnap {
+                tabs: vec![TabSnap {
+                    path: Some(specs[0].tabs[0].path.clone().unwrap()),
+                    snapshot_file: Some("tab-0.txt".to_owned()),
+                    encoding: "UTF-8".to_owned(),
+                    eol: "CRLF".to_owned(),
+                    cursor: 0,
+                    scroll_line: 0,
+                }],
+                active: 0,
+                sidebar_collapsed: false,
+                bounds: None,
+                maximized: false,
+                zoom: 1.0,
+            }],
+        };
+        store
+            .save_session(&dirty_empty, &[Rope::new()])
+            .expect("save emptied dirty tab");
+        let specs = specs_from_session(&store);
+        assert_eq!(
+            specs[0].tabs[0].text, "",
+            "intentionally emptied dirty file must restore empty"
+        );
+        assert_eq!(specs[0].tabs[0].saved_text, "on disk");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

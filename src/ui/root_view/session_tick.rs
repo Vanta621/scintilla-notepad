@@ -170,11 +170,28 @@ impl RootView {
         let (manifest, buffers) = self.build_session_snapshot(cx);
         let store = crate::ui::lock_shared(&self.shared).store.clone();
         let generation = store.claim_save_generation();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = store.save_session_generation(generation, &manifest, &buffers);
-            })
-            .detach();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_w, async_cx| {
+            let res = async_cx
+                .background_executor()
+                .spawn(
+                    async move { store.save_session_generation(generation, &manifest, &buffers) },
+                )
+                .await;
+            if let Err(err) = res {
+                async_cx.update(|cx| {
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |v, cx| {
+                            v.banner = Some(super::Banner::Error(format!(
+                                "Could not back up session: {err}"
+                            )));
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn build_session_snapshot(&self, cx: &mut Context<Self>) -> (SessionManifest, Vec<Rope>) {

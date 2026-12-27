@@ -454,7 +454,7 @@ impl RootView {
                     } else {
                         palette.text_dim
                     })
-                    .child("OVR")
+                    .child(if overwrite { "OVR" } else { "INS" })
                     .on_click(cx.listener(|v, _e, _w, cx| {
                         if v.stage == Stage::Editor
                             && let Some(tab) = v.active_tab_mut()

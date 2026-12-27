@@ -502,44 +502,186 @@ impl SessionStore {
         manifest: &SessionManifest,
         buffers: &[Rope],
     ) -> io::Result<()> {
+        self.save_session_generation_inner(generation, manifest, buffers, false)
+    }
+
+    fn save_session_generation_inner(
+        &self,
+        generation: u64,
+        manifest: &SessionManifest,
+        buffers: &[Rope],
+        fail_manifest_for_test: bool,
+    ) -> io::Result<()> {
+        use std::collections::HashSet;
         let mut written = lock_recovering(&self.written_slots);
         if generation < self.last_save_generation.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.ensure_dirs()?;
-        let mut current = HashMap::new();
+
+        // Record every slot file referenced by the current on-disk manifest so
+        // we never overwrite an in-use slot before the new manifest lands.
+        let live_old_files: HashSet<String> = fs::read_to_string(self.manifest_path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<SessionManifest>(&t).ok())
+            .map(|m| {
+                m.windows
+                    .into_iter()
+                    .flat_map(|w| w.tabs.into_iter())
+                    .filter_map(|t| t.snapshot_file)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut final_manifest = manifest.clone();
+        let mut current: HashMap<String, Rope> = HashMap::new();
+        let mut newly_written: Vec<String> = Vec::new();
         let mut idx = 0usize;
-        for window in &manifest.windows {
-            for tab in &window.tabs {
-                if let Some(file) = &tab.snapshot_file
+        for window in &mut final_manifest.windows {
+            for tab in &mut window.tabs {
+                if tab.snapshot_file.is_some()
                     && let Some(text) = buffers.get(idx)
                 {
-                    let path = self.session_dir().join(file);
-                    let unchanged = written
-                        .remove(file)
-                        .is_some_and(|last| last.is_instance(text) && path.exists());
-                    if !unchanged {
-                        write_atomic(&path, |out| {
+                    // Reuse an already-written slot only when it holds the exact
+                    // same Rope instance and the file still exists on disk.
+                    let reused = written
+                        .iter()
+                        .find(|(name, last)| {
+                            !current.contains_key(name.as_str())
+                                && last.is_instance(text)
+                                && self.session_dir().join(name).exists()
+                        })
+                        .map(|(name, _)| name.clone());
+                    let chosen = if let Some(existing) = reused {
+                        existing
+                    } else {
+                        let fresh = self.next_unique_slot_name(&live_old_files, &current);
+                        let path = self.session_dir().join(&fresh);
+                        if let Err(err) = write_atomic(&path, |out| {
                             codec::encode(out, text, Encoding::Utf8, LineEnding::Lf).map(drop)
-                        })?;
-                    }
-                    current.insert(file.clone(), text.clone());
+                        }) {
+                            for orphan in &newly_written {
+                                let _ = fs::remove_file(self.session_dir().join(orphan));
+                            }
+                            return Err(err);
+                        }
+                        newly_written.push(fresh.clone());
+                        fresh
+                    };
+                    tab.snapshot_file = Some(chosen.clone());
+                    current.insert(chosen, text.clone());
                 }
                 idx += 1;
             }
         }
-        write_json_atomic(&self.manifest_path(), manifest)?;
+
+        if fail_manifest_for_test {
+            for orphan in &newly_written {
+                let _ = fs::remove_file(self.session_dir().join(orphan));
+            }
+            return Err(io::Error::other("simulated manifest write failure"));
+        }
+
+        if let Err(err) = write_json_atomic(&self.manifest_path(), &final_manifest) {
+            for orphan in &newly_written {
+                let _ = fs::remove_file(self.session_dir().join(orphan));
+            }
+            return Err(err);
+        }
+
+        // Manifest landed atomically: now prune previously referenced or old
+        // CoW slot files that are no longer referenced.
+        let dir = self.session_dir();
+        for old_file in &live_old_files {
+            if !current.contains_key(old_file) {
+                let _ = fs::remove_file(dir.join(old_file));
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("slot-")
+                    && name.ends_with(".txt")
+                    && !current.contains_key(&name)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
         *written = current;
         self.last_save_generation
             .store(generation, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Load the manifest plus every snapshot text, in tab order.
-    /// Returns None when no session was ever saved.
-    pub fn load_session(&self) -> Option<(SessionManifest, Vec<Rope>)> {
-        let text = fs::read_to_string(self.manifest_path()).ok()?;
-        let manifest: SessionManifest = serde_json::from_str(&text).ok()?;
+    fn next_unique_slot_name(
+        &self,
+        live_old_files: &std::collections::HashSet<String>,
+        current: &HashMap<String, Rope>,
+    ) -> String {
+        static SLOT_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        loop {
+            let seq = SLOT_SEQ.fetch_add(1, Ordering::SeqCst);
+            let name = format!("slot-{pid}-{epoch_ms}-{seq}.txt");
+            if !live_old_files.contains(&name)
+                && !current.contains_key(&name)
+                && !self.session_dir().join(&name).exists()
+            {
+                return name;
+            }
+        }
+    }
+
+    /// Back up an unparseable `manifest.json` and any existing slot files in
+    /// `session/` into a dedicated `corrupt-<ts>` folder so subsequent saves
+    /// cannot overwrite unrecovered work.
+    fn backup_corrupt_session(&self) {
+        let dir = self.session_dir();
+        let manifest_path = self.manifest_path();
+        if !manifest_path.exists() {
+            return;
+        }
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let backup_dir = dir.join(format!("corrupt-{epoch_ms}"));
+        if fs::create_dir(&backup_dir).is_err() {
+            return;
+        }
+        let _ = fs::copy(&manifest_path, backup_dir.join("manifest.json"));
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                    let _ = fs::copy(&path, backup_dir.join(entry.file_name()));
+                }
+            }
+        }
+    }
+
+    /// Load the manifest plus each tab's restored snapshot slot:
+    /// - `Some(rope)` when `tab.snapshot_file` is `Some` and the slot file
+    ///   was read cleanly (including an intentionally empty 0-byte snapshot).
+    /// - `None` when `tab.snapshot_file` is `None` (clean file-backed tab)
+    ///   or when the referenced slot file is missing/unreadable.
+    pub fn load_session_slots(&self) -> Option<(SessionManifest, Vec<Option<Rope>>)> {
+        let manifest_path = self.manifest_path();
+        let text = match fs::read_to_string(&manifest_path) {
+            Ok(t) => t,
+            Err(_) => return None,
+        };
+        let manifest: SessionManifest = match serde_json::from_str(&text) {
+            Ok(m) => m,
+            Err(_) => {
+                self.backup_corrupt_session();
+                return None;
+            }
+        };
         let mut buffers = Vec::new();
         for window in &manifest.windows {
             for tab in &window.tabs {
@@ -550,10 +692,18 @@ impl SessionStore {
                         let file = fs::File::open(self.session_dir().join(f)).ok()?;
                         codec::decode(file, Some(Encoding::Utf8)).ok()
                     })
-                    .map_or_else(Rope::new, |decoded| decoded.text);
+                    .map(|decoded| decoded.text);
                 buffers.push(content);
             }
         }
+        Some((manifest, buffers))
+    }
+
+    /// Load the manifest plus every snapshot text, in tab order.
+    /// Returns None when no session was ever saved.
+    pub fn load_session(&self) -> Option<(SessionManifest, Vec<Rope>)> {
+        let (manifest, slots) = self.load_session_slots()?;
+        let buffers = slots.into_iter().map(|s| s.unwrap_or_default()).collect();
         Some((manifest, buffers))
     }
 
@@ -968,7 +1118,6 @@ mod tests {
         let dir = temp_config("slot-skip");
         let store = SessionStore::new(dir.clone());
         let manifest = fresh_manifest();
-        let slot = store.session_dir().join("tab-0.txt");
         let mut text = Rope::from("draft");
         let save = |text: &Rope| {
             store
@@ -976,20 +1125,117 @@ mod tests {
                 .expect("save")
         };
         save(&text);
-        // Marks the file, so a rewrite is visible.
-        fs::write(&slot, "marker").expect("mark slot");
+        let first_name = store.load_session().expect("load").0.windows[0].tabs[0]
+            .snapshot_file
+            .clone()
+            .expect("slot name");
+        let first_slot = store.session_dir().join(&first_name);
+        // Mark the file so a rewrite is visible.
+        fs::write(&first_slot, "marker").expect("mark slot");
         save(&text.clone());
-        assert_eq!(fs::read_to_string(&slot).expect("slot"), "marker");
+        assert_eq!(fs::read_to_string(&first_slot).expect("slot"), "marker");
+        // Mutating the text writes a brand-new CoW slot and prunes the old one.
         text.insert(5, "!");
         save(&text);
-        assert_eq!(fs::read_to_string(&slot).expect("slot"), "draft!");
+        let (m2, b2) = store.load_session().expect("load2");
+        assert_eq!(b2, vec![Rope::from("draft!")]);
+        let second_name = m2.windows[0].tabs[0].snapshot_file.clone().expect("slot2");
+        assert_ne!(second_name, first_name);
+        assert!(!first_slot.exists(), "old unreferenced slot pruned");
         // A slot that vanished is written again even when unchanged.
-        fs::remove_file(&slot).expect("drop slot");
+        fs::remove_file(store.session_dir().join(&second_name)).expect("drop slot");
         save(&text);
-        assert_eq!(fs::read_to_string(&slot).expect("slot"), "draft!");
+        assert_eq!(
+            store.load_session().expect("load3").1,
+            vec![Rope::from("draft!")]
+        );
         store.clear_session().expect("clear");
         save(&text);
-        assert_eq!(fs::read_to_string(&slot).expect("slot"), "draft!");
+        assert_eq!(
+            store.load_session().expect("load4").1,
+            vec![Rope::from("draft!")]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_manifest_write_after_tab_reorder_never_corrupts_previous_slots() {
+        let dir = temp_config("cow-reorder-crash");
+        let store = SessionStore::new(dir.clone());
+        let file_a = dir.join("a.txt");
+        let file_b = dir.join("b.txt");
+        let mk_manifest = |paths: &[PathBuf]| SessionManifest {
+            windows: vec![WindowSnap {
+                tabs: paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| TabSnap {
+                        path: Some(p.clone()),
+                        snapshot_file: Some(format!("tab-{i}.txt")),
+                        encoding: "UTF-8".into(),
+                        eol: "CRLF".into(),
+                        cursor: 0,
+                        scroll_line: 0,
+                    })
+                    .collect(),
+                active: 0,
+                sidebar_collapsed: false,
+                bounds: None,
+                maximized: false,
+                zoom: 1.0,
+            }],
+        };
+
+        // Initial save: [A, B]
+        let m1 = mk_manifest(&[file_a.clone(), file_b.clone()]);
+        store
+            .save_session(&m1, &[Rope::from("text of A"), Rope::from("text of B")])
+            .expect("initial save");
+
+        // Reorder to [B, A] with modified text, and simulate manifest write failure.
+        let m2 = mk_manifest(&[file_b.clone(), file_a.clone()]);
+        let save_gen = store.claim_save_generation();
+        let err = store.save_session_generation_inner(
+            save_gen,
+            &m2,
+            &[Rope::from("NEW text of B"), Rope::from("NEW text of A")],
+            true,
+        );
+        assert!(err.is_err(), "simulated manifest write must fail");
+
+        // Loading the session must still return [A -> "text of A", B -> "text of B"].
+        let (loaded_m, loaded_b) = store.load_session().expect("previous session intact");
+        assert_eq!(loaded_m.windows[0].tabs[0].path.as_ref(), Some(&file_a));
+        assert_eq!(loaded_m.windows[0].tabs[1].path.as_ref(), Some(&file_b));
+        assert_eq!(loaded_b[0], Rope::from("text of A"));
+        assert_eq!(loaded_b[1], Rope::from("text of B"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_manifest_is_backed_up_with_its_slots() {
+        let dir = temp_config("corrupt-manifest");
+        let store = SessionStore::new(dir.clone());
+        fs::create_dir_all(store.session_dir()).expect("mkdir");
+        fs::write(store.manifest_path(), "{ not valid json").expect("corrupt manifest");
+        fs::write(store.session_dir().join("tab-0.txt"), "precious note").expect("seed slot");
+
+        assert!(store.load_session().is_none());
+
+        let backup_dir = fs::read_dir(store.session_dir())
+            .expect("read_dir")
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("corrupt-"))
+            .expect("backup dir created")
+            .path();
+        assert_eq!(
+            fs::read_to_string(backup_dir.join("manifest.json")).expect("bak manifest"),
+            "{ not valid json"
+        );
+        assert_eq!(
+            fs::read_to_string(backup_dir.join("tab-0.txt")).expect("bak slot"),
+            "precious note"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
