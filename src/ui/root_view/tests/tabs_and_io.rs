@@ -1,0 +1,516 @@
+use super::super::tabs_io::save_needs_conflict_check;
+use super::*;
+
+#[test]
+fn close_decision_truth_table() {
+    assert_eq!(
+        decide_close(1, true, true),
+        CloseAction::CloseAndSaveSession
+    );
+    assert_eq!(
+        decide_close(1, true, false),
+        CloseAction::CloseAndSaveSession
+    );
+    assert_eq!(decide_close(1, false, true), CloseAction::PromptSave);
+    assert_eq!(
+        decide_close(1, false, false),
+        CloseAction::CloseAndClearSession
+    );
+    assert_eq!(
+        decide_close(2, true, false),
+        CloseAction::CloseWithoutSessionWrite
+    );
+    assert_eq!(
+        decide_close(2, false, false),
+        CloseAction::CloseWithoutSessionWrite
+    );
+    assert_eq!(decide_close(2, true, true), CloseAction::PromptSave);
+    assert_eq!(decide_close(2, false, true), CloseAction::PromptSave);
+    assert_eq!(
+        decide_close(3, true, false),
+        CloseAction::CloseWithoutSessionWrite
+    );
+    assert_eq!(decide_close(3, false, true), CloseAction::PromptSave);
+}
+
+#[test]
+fn unsaved_detection_empty_untitled_and_saved_files() {
+    let mut empty = tab(None, "");
+    assert!(!empty.has_unsaved_changes());
+    empty.eol = LineEnding::Lf;
+    empty.refresh_dirty();
+    assert!(!empty.has_unsaved_changes());
+    assert!(!empty.dirty);
+
+    let mut scratch = tab(None, "");
+    scratch.buffer.insert_text("x");
+    scratch.refresh_dirty();
+    assert!(scratch.has_unsaved_changes());
+    assert!(scratch.dirty);
+    scratch.buffer.backspace();
+    scratch.refresh_dirty();
+    assert!(!scratch.has_unsaved_changes());
+    assert!(!scratch.dirty);
+
+    let path = Some(PathBuf::from("note.txt"));
+    assert!(!tab(path.clone(), "same").has_unsaved_changes());
+    let mut changed = tab(path.clone(), "same");
+    changed.buffer.insert_text("X");
+    assert!(changed.has_unsaved_changes());
+    changed.buffer.undo();
+    changed.refresh_dirty();
+    assert!(
+        !changed.has_unsaved_changes(),
+        "undo back to the saved version clears dirty"
+    );
+    let mut emptied = tab(path.clone(), "same");
+    emptied.buffer.set_text("");
+    assert!(emptied.has_unsaved_changes());
+    let mut empty_file = tab(path, "");
+    empty_file.eol = LineEnding::Lf;
+    assert!(empty_file.has_unsaved_changes());
+}
+
+#[test]
+fn snapshot_file_skips_only_clean_path_tabs() {
+    let path = Some(PathBuf::from("note.txt"));
+    assert_eq!(
+        RootView::snapshot_file_for_tab(&tab(path.clone(), "same"), 3),
+        None,
+        "clean path-backed tab restores from disk, no slot needed"
+    );
+    let mut changed = tab(path, "same");
+    changed.buffer.insert_text("X");
+    assert_eq!(
+        RootView::snapshot_file_for_tab(&changed, 3),
+        Some("tab-3.txt".to_owned()),
+        "dirty path tab keeps its snapshot slot"
+    );
+    assert_eq!(
+        RootView::snapshot_file_for_tab(&tab(None, "scratch"), 0),
+        Some("tab-0.txt".to_owned()),
+        "untitled tab with text keeps its slot"
+    );
+    assert_eq!(
+        RootView::snapshot_file_for_tab(&tab(None, ""), 1),
+        Some("tab-1.txt".to_owned()),
+        "empty untitled tab keeps its slot"
+    );
+}
+
+#[test]
+fn untitled_display_title_allows_filename_invalid_punctuation() {
+    let table = "| Category | Core Question It Answers |";
+    assert_eq!(tab(None, table).display_name(), table);
+    assert_eq!(
+        tab(None, "https://example.com").display_name(),
+        "https://example.com"
+    );
+    assert_eq!(tab(None, "<h1>Title</h1>").display_name(), "<h1>Title</h1>");
+    assert_eq!(tab(None, "\nbody").display_name(), "Untitled");
+}
+
+#[test]
+fn untitled_display_title_derives_from_first_line_and_caches_by_version() {
+    let mut t = tab(None, "");
+    assert_eq!(t.display_name(), "Untitled");
+    {
+        let cache = t.untitled_display_title_cache.borrow();
+        let (version, title) = cache.as_ref().expect("empty title cached");
+        assert_eq!(*version, t.buffer.version());
+        assert!(title.is_none());
+    }
+
+    let table = "  | Category | Core Question It Answers |\nmore";
+    t.buffer.set_text(table);
+    let table_version = t.buffer.version();
+    assert_eq!(t.display_name(), "| Category | Core Question It Answers |");
+    assert_eq!(t.display_name(), "| Category | Core Question It Answers |");
+    {
+        let cache = t.untitled_display_title_cache.borrow();
+        let (version, title) = cache.as_ref().expect("derived title cached");
+        assert_eq!(*version, table_version);
+        assert_eq!(
+            title.as_deref(),
+            Some("| Category | Core Question It Answers |")
+        );
+    }
+
+    t.buffer.set_text("\nonly body text");
+    let empty_version = t.buffer.version();
+    assert_eq!(t.display_name(), "Untitled");
+    {
+        let cache = t.untitled_display_title_cache.borrow();
+        let (version, title) = cache.as_ref().expect("none title cached");
+        assert_eq!(*version, empty_version);
+        assert!(title.is_none());
+    }
+}
+
+#[test]
+fn untitled_display_title_keeps_tabs_as_spaces() {
+    assert_eq!(tab(None, "before\tafter").display_name(), "before after");
+    assert_eq!(tab(None, "a\u{01}b\u{7F}c").display_name(), "abc");
+}
+
+#[test]
+fn save_dialog_filename_uses_strict_safe_stem_only_for_untitled_tabs() {
+    assert_eq!(tab(None, "").save_dialog_filename(), "Untitled");
+    assert_eq!(tab(None, "   ").save_dialog_filename(), "Untitled");
+    assert_eq!(
+        tab(None, "| Category | Core Question It Answers |").save_dialog_filename(),
+        "Untitled"
+    );
+    assert_eq!(
+        tab(None, "<h1>Title</h1>").save_dialog_filename(),
+        "Untitled"
+    );
+    assert_eq!(
+        tab(None, "https://example.com").save_dialog_filename(),
+        "https.txt"
+    );
+    assert_eq!(
+        tab(None, "Note 12/16").save_dialog_filename(),
+        "Note 12.txt"
+    );
+    assert_eq!(tab(None, "foo. . ").save_dialog_filename(), "foo.txt");
+    for reserved in ["CON", "nul.txt", "LPT1", "com9.log"] {
+        assert_eq!(
+            tab(None, reserved).save_dialog_filename(),
+            "Untitled",
+            "{reserved:?} must never be proposed as a Save As filename"
+        );
+    }
+
+    let saved = tab(
+        Some(PathBuf::from("folder").join("diary.txt")),
+        "Different first line",
+    );
+    assert_eq!(saved.display_name(), "diary.txt");
+    assert_eq!(saved.save_dialog_filename(), "diary.txt");
+}
+
+#[test]
+fn restored_untitled_tab_reads_dirty() {
+    let restored = RootView::build_tab(
+        1,
+        TabInit {
+            path: None,
+            text: "scratch note".into(),
+            saved_text: Rope::new(),
+            saved_encoding: Encoding::Utf8,
+            saved_eol: LineEnding::Crlf,
+            encoding: Encoding::Utf8,
+            eol: LineEnding::Crlf,
+            cursor: 0,
+            scroll_line: 0,
+            disk_modified: None,
+            disk_len: 0,
+        },
+    );
+    assert!(
+        restored.has_unsaved_changes(),
+        "restored untitled content is unsaved work and must prompt on close"
+    );
+    assert_eq!(restored.display_name(), "scratch note");
+    assert_eq!(restored.save_dialog_filename(), "scratch note.txt");
+    let clean = RootView::build_tab(
+        2,
+        TabInit {
+            path: Some(PathBuf::from("note.txt")),
+            text: "same".into(),
+            saved_text: "same".into(),
+            saved_encoding: Encoding::Utf8,
+            saved_eol: LineEnding::Crlf,
+            encoding: Encoding::Utf8,
+            eol: LineEnding::Crlf,
+            cursor: 0,
+            scroll_line: 0,
+            disk_modified: None,
+            disk_len: 5,
+        },
+    );
+    assert!(!clean.has_unsaved_changes());
+}
+
+#[gpui::test]
+fn save_conflict_pauses_until_overwrite(cx: &mut gpui::TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("scintilla-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let path = dir.join("conflict.txt");
+    std::fs::write(&path, "one").expect("seed file");
+    let loaded = crate::file_io::load_file(&path).expect("load seed");
+
+    let (root, cx) = setup_root_view(cx);
+    cx.update(|_window, cx| {
+        root.update(cx, |view, _cx| {
+            let tab = &mut view.tabs[view.active];
+            tab.path = Some(path.clone());
+            tab.disk_modified = loaded.modified;
+            tab.disk_len = loaded.len;
+            tab.buffer.insert_text("!");
+            tab.refresh_dirty();
+        });
+    });
+    // Someone else edits the file after the tab recorded its stamp.
+    std::fs::write(&path, "external-change").expect("external edit");
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| view.save_active(window, cx));
+    });
+    assert!(
+        cx.read_entity(&root, |view, _cx| view.pending_save_conflict.is_some()),
+        "an external change must pause the queued save"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "external-change",
+        "nothing may be written before the user decides"
+    );
+
+    cx.update(|_window, cx| {
+        root.update(cx, |view, cx| view.resolve_save_conflict_overwrite(cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "!hello needle world"
+    );
+    assert!(cx.read_entity(&root, |view, _cx| view.pending_save_conflict.is_none()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn external_drop_is_ignored_while_confirm_modal_is_open(cx: &mut gpui::TestAppContext) {
+    let (root, cx) = setup_root_view(cx);
+    let dir = std::env::temp_dir().join(format!("scintilla-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let path = dir.join("drop.txt");
+    std::fs::write(&path, "dropped").expect("seed");
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            assert!(
+                !view.handle_external_paths(vec![path.clone()], window, cx),
+                "a drop behind the modal is refused"
+            );
+        });
+    });
+    cx.run_until_parked();
+    let (opened, pending) = cx.read_entity(&root, |view, _cx| {
+        (
+            view.tabs.iter().any(|t| t.buffer.text() == "dropped"),
+            view.pending_confirm.is_some(),
+        )
+    });
+    assert!(!opened, "no tab may open behind the modal");
+    assert!(pending);
+    // Once the modal is gone the same drop is accepted.
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.pending_confirm = None;
+            assert!(view.handle_external_paths(vec![path.clone()], window, cx));
+        });
+    });
+    cx.run_until_parked();
+    let opened = cx.read_entity(&root, |view, _cx| {
+        view.tabs.iter().any(|t| t.buffer.text() == "dropped")
+    });
+    assert!(opened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn missing_recent_file_is_pruned_and_reported(cx: &mut gpui::TestAppContext) {
+    let (root, cx) = setup_root_view(cx);
+    let missing = std::env::temp_dir().join(format!(
+        "scintilla-missing-recent-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing);
+    cx.update(|_window, cx| {
+        root.update(cx, |view, _cx| {
+            let mut s = crate::ui::lock_shared(&view.shared);
+            s.recent.files = vec![missing.clone()];
+        });
+    });
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.open_paths(vec![missing.clone()], false, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (recent, banner) = cx.read_entity(&root, |view, _cx| {
+        let recent = crate::ui::lock_shared(&view.shared).recent.files.clone();
+        let banner = match &view.banner {
+            Some(Banner::Error(message)) => Some(message.clone()),
+            _ => None,
+        };
+        (recent, banner)
+    });
+    assert!(!recent.contains(&missing), "stale entry pruned: {recent:?}");
+    let banner = banner.expect("the open error is still shown");
+    assert!(banner.contains("Could not open"), "banner: {banner}");
+}
+
+#[gpui::test]
+fn batch_open_errors_summarize_and_replace_only_error_banners(cx: &mut gpui::TestAppContext) {
+    let (root, cx) = setup_root_view(cx);
+    let dir = std::env::temp_dir().join(format!("scintilla-batch-{}", std::process::id()));
+    let missing_one = dir.join("missing-one.txt");
+    let missing_two = dir.join("missing-two.txt");
+    cx.update(|_window, cx| {
+        root.update(cx, |view, _cx| {
+            view.banner = Some(Banner::Error("older error".to_owned()));
+        });
+    });
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.open_paths(
+                vec![missing_one.clone(), missing_two.clone()],
+                false,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let banner = cx.read_entity(&root, |view, _cx| match &view.banner {
+        Some(Banner::Error(message)) => message.clone(),
+        _ => String::new(),
+    });
+    assert!(banner.contains("missing-one"), "banner: {banner}");
+    assert!(banner.contains("(+1 more)"), "banner: {banner}");
+
+    // An external-change notice is not clobbered by an open error.
+    cx.update(|_window, cx| {
+        root.update(cx, |view, _cx| {
+            view.banner = Some(Banner::ExternalChanged {
+                path: PathBuf::from("gone.txt"),
+            });
+        });
+    });
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| {
+            view.open_paths(vec![missing_one], false, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let still_external = cx.read_entity(&root, |view, _cx| {
+        matches!(&view.banner, Some(Banner::ExternalChanged { .. }))
+    });
+    assert!(still_external);
+}
+
+#[test]
+fn save_conflict_only_for_plain_saves_to_existing_unconfirmed_paths() {
+    let path = PathBuf::from("note.txt");
+    let existing = Some(path.as_path());
+    assert!(save_needs_conflict_check(existing, false, None, 7));
+    assert!(
+        !save_needs_conflict_check(existing, true, None, 7),
+        "Save As is an explicit path choice"
+    );
+    assert!(
+        !save_needs_conflict_check(None, false, None, 7),
+        "untitled saves open a dialog"
+    );
+    assert!(
+        !save_needs_conflict_check(existing, false, Some(7), 7),
+        "Overwrite confirms exactly the tab it was answered for"
+    );
+    assert!(
+        save_needs_conflict_check(existing, false, Some(8), 7),
+        "a confirmation must not leak to another tab"
+    );
+}
+
+#[test]
+fn encoding_or_eol_switch_marks_tab_dirty_until_saved() {
+    let mut tab = RootView::build_tab(
+        1,
+        TabInit {
+            path: Some(PathBuf::from("note.txt")),
+            text: "x\n".into(),
+            saved_text: "x\n".into(),
+            encoding: Encoding::Utf8,
+            eol: LineEnding::Crlf,
+            saved_encoding: Encoding::Utf8,
+            saved_eol: LineEnding::Crlf,
+            cursor: 0,
+            scroll_line: 0,
+            disk_modified: None,
+            disk_len: 2,
+        },
+    );
+    assert!(!tab.has_unsaved_changes());
+    tab.encoding = Encoding::Utf16Be;
+    tab.refresh_dirty();
+    assert!(tab.dirty, "encoding change must mark the tab dirty");
+    // Reverting clears it: dirty compares against the saved baseline.
+    tab.encoding = Encoding::Utf8;
+    tab.refresh_dirty();
+    assert!(!tab.dirty);
+    tab.eol = LineEnding::Lf;
+    tab.refresh_dirty();
+    assert!(tab.dirty, "EOL change must mark the tab dirty");
+}
+
+#[test]
+fn save_writes_tab_encoding_and_eol_not_the_old_file_ones() {
+    let dir = std::env::temp_dir().join(format!("scintilla-save-enc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let path = dir.join("chosen.txt");
+    // On disk: UTF-8/CRLF. The tab chose UTF-16 LE/LF, and that choice
+    // must win over re-detecting the file being replaced.
+    crate::file_io::save_file_atomic(&path, &"old\n".into(), Encoding::Utf8, LineEnding::Crlf)
+        .expect("seed file");
+    let tab = RootView::build_tab(
+        1,
+        TabInit {
+            path: Some(path.clone()),
+            text: "new\nline\n".into(),
+            saved_text: "old\n".into(),
+            encoding: Encoding::Utf16Le,
+            eol: LineEnding::Lf,
+            saved_encoding: Encoding::Utf8,
+            saved_eol: LineEnding::Crlf,
+            cursor: 0,
+            scroll_line: 0,
+            disk_modified: None,
+            disk_len: 4,
+        },
+    );
+    assert!(tab.has_unsaved_changes());
+    let outcome = RootView::run_save_job(RootView::save_job_for(&tab, path.clone()));
+    assert!(outcome.result.is_ok(), "save failed: {:?}", outcome.result);
+    let loaded = crate::file_io::load_file(&path).expect("load back");
+    assert_eq!(loaded.encoding, Encoding::Utf16Le);
+    assert_eq!(loaded.eol, LineEnding::Lf);
+    assert_eq!(loaded.text, "new\nline\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_untitled_tabs_use_the_settings_defaults() {
+    let settings = crate::session::Settings {
+        default_encoding: Encoding::Utf16Le,
+        default_eol: LineEnding::Lf,
+        ..Default::default()
+    };
+    let shared = crate::ui::Shared::new(
+        crate::session::SessionStore::new(std::env::temp_dir()),
+        settings,
+        crate::session::RecentState::default(),
+        None,
+        None,
+    );
+    let tab = RootView::make_untitled_tab(&shared);
+    assert_eq!(tab.encoding, Encoding::Utf16Le);
+    assert_eq!(tab.eol, LineEnding::Lf);
+    assert_eq!(tab.saved_encoding, Encoding::Utf16Le);
+    assert_eq!(tab.saved_eol, LineEnding::Lf);
+    assert!(!tab.has_unsaved_changes(), "a fresh tab is not dirty");
+}

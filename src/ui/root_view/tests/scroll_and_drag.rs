@@ -1,0 +1,284 @@
+use super::super::scroll::{
+    step_pixel_scroll, vertical_scroll_for_ratio, wrap_toggle_scroll_target,
+};
+use super::*;
+use crate::ui::editor::ScrollbarAxis;
+use crate::ui::editor::ScrollbarGeometry;
+use gpui::{point, px, size};
+
+#[test]
+fn pixel_scroll_steps_smoothly_without_quantization_jumps() {
+    // 100 lines, 20px each, 200px viewport (10 visible rows).
+    let counts = [1usize; 100];
+    // Sub-row pixel scroll moves smoothly by exact pixels, not 3-row jumps.
+    let (l, s, y) = step_pixel_scroll(100, 20.0, 200.0, 0, 0, 0.0, 7.0, |i| counts[i]);
+    assert_eq!((l, s, y), (0, 0, 7.0));
+    let (l, s, y) = step_pixel_scroll(100, 20.0, 200.0, l, s, y, 7.0, |i| counts[i]);
+    assert_eq!((l, s, y), (0, 0, 14.0));
+    let (l, s, y) = step_pixel_scroll(100, 20.0, 200.0, l, s, y, 7.0, |i| counts[i]);
+    assert_eq!((l, s, y), (1, 0, 1.0));
+    // Scrolling back up 7px smoothly returns to line 0, y = 14.0.
+    let (l, s, y) = step_pixel_scroll(100, 20.0, 200.0, l, s, y, -7.0, |i| counts[i]);
+    assert_eq!((l, s, y), (0, 0, 14.0));
+}
+
+#[test]
+fn pixel_scroll_walks_wrapped_lines_up_and_down_smoothly() {
+    // Line 0: 5 wrapped rows; Line 1: 4 wrapped rows; Line 2: 3 wrapped rows.
+    let counts = [5usize, 4, 3, 2, 2, 2, 2, 2];
+    // At (line 1, skip 0, y 0), scrolling up 1px lands at the BOTTOM of line 0
+    // (skip 4, y 19), never jumping straight to (line 0, skip 0).
+    let (l, s, y) = step_pixel_scroll(counts.len(), 20.0, 100.0, 1, 0, 0.0, -1.0, |i| counts[i]);
+    assert_eq!((l, s, y), (0, 4, 19.0));
+    // Scrolling up one full row from (line 1, skip 0, y 0) lands on (0, 4, 0).
+    let (l, s, y) = step_pixel_scroll(counts.len(), 20.0, 100.0, 1, 0, 0.0, -20.0, |i| counts[i]);
+    assert_eq!((l, s, y), (0, 4, 0.0));
+    // Scrolling down across wrapped line 0 into line 1.
+    let (l, s, y) = step_pixel_scroll(counts.len(), 20.0, 100.0, 0, 4, 5.0, 20.0, |i| counts[i]);
+    assert_eq!((l, s, y), (1, 0, 5.0));
+}
+
+#[test]
+fn pixel_scroll_allows_wrapped_docs_past_logical_line_count_minus_visible() {
+    // 10 logical lines, each wrapping into 4 visual rows (40 visual rows = 800px),
+    // viewport = 160px (8 visual rows). Old logical clamp `10 - 8 = 2` blocked lines 3..9;
+    // true bottom is line 8, skip 0 (lines 8 and 9 = 8 visual rows = 160px).
+    let counts = [4usize; 10];
+    let (l, s, y) = step_pixel_scroll(10, 20.0, 160.0, 0, 0, 0.0, 10_000.0, |i| counts[i]);
+    assert_eq!((l, s, y), (8, 0, 0.0));
+    // Fractional viewport height (170px = 8.5 rows): true bottom keeps 170px filled.
+    let (l, s, y) = step_pixel_scroll(10, 20.0, 170.0, 0, 0, 0.0, 10_000.0, |i| counts[i]);
+    assert_eq!((l, s, y), (7, 3, 10.0));
+    // Re-scrolling down at the bottom stays idempotent (zero jitter/snap-back).
+    let next = step_pixel_scroll(10, 20.0, 170.0, l, s, y, 20.0, |i| counts[i]);
+    assert_eq!(next, (7, 3, 10.0));
+    // Short document that fits inside viewport stays pinned at (0, 0, 0).
+    assert_eq!(
+        step_pixel_scroll(2, 20.0, 200.0, 0, 0, 0.0, 60.0, |_| 1),
+        (0, 0, 0.0)
+    );
+}
+
+#[test]
+fn scrollbar_hit_test_and_drag_preserves_grab_offset() {
+    let geo = ScrollbarGeometry {
+        thumb_bounds: Bounds::new(point(px(793.0), px(120.0)), size(px(4.0), px(40.0))),
+        hit_bounds: Bounds::new(point(px(786.0), px(20.0)), size(px(26.0), px(200.0))),
+        track_start: 20.0,
+        thumb_len: 40.0,
+        travel_px: 160.0,
+        total_px: 1000.0,
+        viewport_px: 200.0,
+        exact_total_rows: Some(50),
+        total_lines: 50,
+    };
+
+    // Outside the hit strip returns None.
+    assert_eq!(
+        geo.hit_test(ScrollbarAxis::Vertical, point(px(700.0), px(130.0))),
+        None
+    );
+
+    // Grabbing inside the thumb (including horizontal padding margin) preserves exact grab offset.
+    let (on_thumb, grab) = geo
+        .hit_test(ScrollbarAxis::Vertical, point(px(805.0), px(132.0)))
+        .expect("thumb hit");
+    assert!(on_thumb);
+    assert!((grab - 12.0).abs() < 0.01);
+
+    // Moving 0 px from initial press keeps ratio identical (0.625 = (120 - 20) / 160).
+    let same = geo.ratio_for_drag(ScrollbarAxis::Vertical, point(px(805.0), px(132.0)), grab);
+    assert!((same - 0.625).abs() < 0.001);
+
+    // Dragging to top/bottom clamps cleanly in 0.0..=1.0.
+    assert_eq!(
+        geo.ratio_for_drag(ScrollbarAxis::Vertical, point(px(805.0), px(-50.0)), grab),
+        0.0
+    );
+    assert_eq!(
+        geo.ratio_for_drag(ScrollbarAxis::Vertical, point(px(805.0), px(500.0)), grab),
+        1.0
+    );
+
+    // Track click above thumb centers thumb under pointer.
+    let (on_thumb, track_grab) = geo
+        .hit_test(ScrollbarAxis::Vertical, point(px(790.0), px(60.0)))
+        .expect("track hit");
+    assert!(!on_thumb);
+    assert!((track_grab - 20.0).abs() < 0.01);
+    let jumped = geo.ratio_for_drag(
+        ScrollbarAxis::Vertical,
+        point(px(790.0), px(60.0)),
+        track_grab,
+    );
+    assert!((jumped - ((60.0 - 20.0 - 20.0) / 160.0)).abs() < 0.001);
+}
+
+#[test]
+fn scrollbar_ratio_maps_unwrapped_wrapped_and_large_docs() {
+    // Unwrapped 100 lines * 20px = 2000px in 200px viewport -> max_scroll = 1800px.
+    let (line, skip, y) =
+        vertical_scroll_for_ratio(0.5, 100, 20.0, 200.0, 2000.0, Some(100), false, |_| 1);
+    assert_eq!((line, skip, y), (45, 0, 0.0));
+    let (line, skip, y) =
+        vertical_scroll_for_ratio(1.0, 100, 20.0, 200.0, 2000.0, Some(100), false, |_| 1);
+    assert_eq!((line, skip, y), (90, 0, 0.0));
+
+    // Wrapped small doc: 10 logical lines * 4 visual rows * 20px = 800px, viewport 160px -> max_scroll 640px.
+    let counts = [4usize; 10];
+    let (line, skip, y) =
+        vertical_scroll_for_ratio(0.5, 10, 20.0, 160.0, 800.0, Some(40), true, |i| counts[i]);
+    // 0.5 * 640 = 320px = 16 visual rows = line 4, skip 0.
+    assert_eq!((line, skip, y), (4, 0, 0.0));
+    let (line, skip, y) =
+        vertical_scroll_for_ratio(1.0, 10, 20.0, 160.0, 800.0, Some(40), true, |i| counts[i]);
+    assert_eq!((line, skip, y), (8, 0, 0.0));
+
+    // Large wrapped doc (> 500 lines, exact_total_rows = None) clamps bottom cleanly.
+    let (line, skip, y) =
+        vertical_scroll_for_ratio(1.0, 600, 20.0, 160.0, 12_000.0, None, true, |_| 4);
+    assert_eq!((line, skip, y), (598, 0, 0.0));
+}
+
+#[test]
+fn wrap_toggle_preserves_subrow_offset_and_clamps_unwrapped_eof() {
+    // Sub-row scroll at skip == 0 is preserved on wrap OFF (no downward snap).
+    assert_eq!(
+        wrap_toggle_scroll_target(100, 20.0, 200.0, 10, 0, 12.0, false),
+        (10, 0, 12.0)
+    );
+    // Mid-wrapped-line skip resets cleanly to the start of the logical line.
+    assert_eq!(
+        wrap_toggle_scroll_target(100, 20.0, 200.0, 10, 3, 12.0, false),
+        (10, 0, 0.0)
+    );
+    // Wrapped scroll past unwrapped EOF clamps cleanly to the last full viewport.
+    assert_eq!(
+        wrap_toggle_scroll_target(100, 20.0, 200.0, 93, 1, 5.0, false),
+        (90, 0, 0.0)
+    );
+}
+
+#[gpui::test]
+fn ctrl_end_reveals_caret_in_long_document(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-end",
+            crate::ui::DocEnd,
+            Some("Editor"),
+        )]);
+    });
+    let text: String = (0..200).map(|i| format!("line{i}\n")).collect();
+    let (root, cx) = setup_root_view_with_text(cx, text);
+    cx.update(|window, cx| {
+        let fh = root.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+    });
+    cx.simulate_keystrokes("ctrl-end");
+    let (caret_line, caret_top, viewport_h) = cx.read_entity(&root, |view, _cx| {
+        let tab = &view.tabs[view.active];
+        let caret_line = tab.buffer.line_of_char_pub(tab.buffer.cursor());
+        let (lh, h) = view
+            .layout
+            .as_ref()
+            .map(|l| (f32::from(l.line_height), f32::from(l.bounds.size.height)))
+            .unwrap_or((0.0, 0.0));
+        let caret_top = (caret_line - tab.scroll_line) as f32 * lh - tab.scroll_y_px;
+        (caret_line, caret_top, h)
+    });
+    assert!(viewport_h > 0.0, "layout should be painted by now");
+    assert!(
+        caret_top < viewport_h && caret_top > -viewport_h,
+        "caret line {caret_line} at top {caret_top}px must be inside viewport height {viewport_h}px"
+    );
+}
+
+#[gpui::test]
+fn delete_at_eof_clamps_scroll_without_blank_page(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.bind_keys([
+            gpui::KeyBinding::new("ctrl-end", crate::ui::DocEnd, Some("Editor")),
+            gpui::KeyBinding::new("backspace", crate::ui::Backspace, Some("Editor")),
+        ]);
+    });
+    let text: String = (0..200).map(|i| format!("line{i}\n")).collect();
+    let (root, cx) = setup_root_view_with_text(cx, text);
+    cx.update(|window, cx| {
+        let fh = root.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+    });
+    cx.simulate_keystrokes("ctrl-end");
+    // Select from line 150 to EOF (the duplicated tail) and delete it.
+    cx.update(|_window, cx| {
+        root.update(cx, |view, _cx| {
+            let tab = &mut view.tabs[view.active];
+            let start = tab.buffer.logical_lines(150, 1)[0].2;
+            let len = tab.buffer.len_chars();
+            tab.buffer.set_selection(start, len);
+        });
+    });
+    cx.simulate_keystrokes("backspace");
+    let (last_top, viewport_h) = cx.read_entity(&root, |view, _cx| {
+        let tab = &view.tabs[view.active];
+        let total = tab.buffer.line_count().max(1);
+        let (lh, h) = view
+            .layout
+            .as_ref()
+            .map(|l| (f32::from(l.line_height), f32::from(l.bounds.size.height)))
+            .unwrap_or((0.0, 0.0));
+        let last_top = ((total - 1 - tab.scroll_line) as f32) * lh - tab.scroll_y_px;
+        (last_top, h)
+    });
+    assert!(viewport_h > 0.0, "layout should be painted by now");
+    assert!(
+        last_top >= -1.0 && last_top < viewport_h,
+        "last line top {last_top}px must sit inside the viewport ({viewport_h}px), no blank page below"
+    );
+}
+
+#[gpui::test]
+fn drag_select_past_edge_autoscrolls(cx: &mut gpui::TestAppContext) {
+    let text: String = (0..200).map(|i| format!("line{i}\n")).collect();
+    let (root, cx) = setup_root_view_with_text(cx, text);
+    cx.update(|window, cx| {
+        let fh = root.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+    });
+    let (origin_x, bottom_y) = cx.read_entity(&root, |view, _cx| {
+        view.layout
+            .as_ref()
+            .map(|l| (f32::from(l.bounds.origin.x), f32::from(l.bounds.bottom())))
+            .unwrap_or((0.0, 0.0))
+    });
+    let before = cx.read_entity(&root, |view, _cx| view.tabs[view.active].scroll_line);
+    let start = point(px(origin_x + 20.0), px(bottom_y - 10.0));
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    // 20px below the editor bounds but still inside the window
+    // (the test platform drops move events outside the window).
+    cx.simulate_mouse_move(
+        point(px(origin_x + 20.0), px(bottom_y + 20.0)),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let (selecting, has_pointer) = cx.read_entity(&root, |view, _cx| {
+        (view.is_selecting, view.pointer_pos.is_some())
+    });
+    assert!(selecting, "mouse down must start drag selection");
+    assert!(has_pointer, "mouse move must record pointer position");
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| view.tick(window, cx));
+    });
+    cx.update(|window, cx| {
+        root.update(cx, |view, cx| view.tick(window, cx));
+    });
+    let after = cx.read_entity(&root, |view, _cx| view.tabs[view.active].scroll_line);
+    assert!(
+        after > before,
+        "holding a drag below the viewport must auto-scroll ({before} -> {after})"
+    );
+    cx.simulate_mouse_up(
+        point(px(origin_x + 20.0), px(bottom_y + 20.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+}
