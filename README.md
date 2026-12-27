@@ -18,11 +18,11 @@ Zero network calls, zero telemetry, no background daemon.
   <tr>
     <td align="center" width="50%">
       <img alt="Lagoon Dark with left sidebar and line numbers" src="docs/screenshots/lagoon-sidebar.png" width="440"><br>
-      <sub><b>Lagoon Dark</b> — collapsible sidebar with live previews &amp; line-number gutter</sub>
+      <sub><b>Lagoon Dark</b> — resizable sidebar with live previews &amp; line-number gutter</sub>
     </td>
     <td align="center" width="50%">
-      <img alt="System Light palette matching Windows 11 Notepad" src="docs/screenshots/system-light.png" width="440"><br>
-      <sub><b>System Light</b> — faithful Windows 11 Notepad Fluent 2 palette &amp; live accent</sub>
+      <img alt="System Light palette with live Windows accent" src="docs/screenshots/system-light.png" width="440"><br>
+      <sub><b>System Light</b> — Windows 11 Notepad-style surfaces &amp; live Windows accent</sub>
     </td>
   </tr>
 </table>
@@ -30,14 +30,18 @@ Zero network calls, zero telemetry, no background daemon.
 ## Highlights
 
 - **Fast, large-file-friendly editor:** Ropey-backed text buffer with
+  parallel multi-core UTF-8 loading (`>= 16 MiB`), `O(1)`/`O(log N)`
+  structural-sharing undo and delete, zero-copy in-app clipboard,
   viewport-local layout and painting, word wrap or horizontal scrolling,
   optional line-number gutter and current-line highlight, native IME
   composition (CJK, dead keys, emoji picker), zoom (`50%`–`400%`),
   overwrite mode (`Ins`), and classic Notepad `F5` time/date insert.
 - **Two tab layouts:** Classic **top tab strip** by default (drag to
-  reorder, middle-click to close, smooth wheel scrolling with edge fades
-  and overflow chevrons) or a collapsible **left sidebar** with live
-  two-line document previews and zero-jump consecutive tab closing.
+  reorder with edge auto-scroll and styled drag previews, middle-click to
+  close, smooth wheel scrolling with edge fades and overflow chevrons) or
+  a **resizable left sidebar** (double-click edge to reset,
+  pull-and-release to collapse or reopen) with live two-line document
+  previews and zero-jump consecutive tab closing.
 - **Floating Find & Replace (`Ctrl+F` / `Ctrl+H`):** Match counter,
   `Aa Case`, `W Word`, `.* Regex` (with `$1` capture-group replacement
   and live pattern validation), `↻ Wrap`, Replace, and Replace All.
@@ -50,9 +54,9 @@ Zero network calls, zero telemetry, no background daemon.
   for the full menu). **Auto-Correct** (gated on Spell Check) fixes
   typos, double-caps, standalone `i`, and sentence starts at word
   boundaries with single-step `Ctrl+Z` undo.
-- **Three palettes, four modes:** Choose **System** (default — faithfully
-  matches Windows 11 Notepad's Fluent 2 surfaces and your live Windows
-  accent color), **Scintilla** (warm paper / obsidian), or **Lagoon**
+- **Three palettes, four modes:** Choose **System** (default — Windows 11
+  Notepad-style surfaces with your live Windows accent color),
+  **Scintilla** (warm paper / obsidian), or **Lagoon**
   (cool oceanic) across **System**, **Light**, **Dark**, and **OLED**
   (true-black OLED available on Scintilla and Lagoon).
 - **Encoding & session fidelity:** Detects and preserves `UTF-8`,
