@@ -870,6 +870,8 @@ fn trailing_word_same_line(ctx: &str) -> Option<&str> {
 fn user_default_locale_tag() -> Option<String> {
     use windows::Win32::Globalization::GetUserDefaultLocaleName;
     let mut buf = [0u16; 85];
+    // SAFETY: the binding passes buf with its own length, so the call writes
+    // inside it.
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
     if len <= 1 {
         return None;
@@ -888,6 +890,10 @@ fn worker_loop(cmd_rx: Receiver<Command>, res_tx: Sender<SpellResult>) {
     };
     use windows::core::{HSTRING, PWSTR};
 
+    // SAFETY: COM is initialised on this dedicated thread before any COM call
+    // and uninitialised once, at the end. Every interface is a local of `run`,
+    // so all are released when it returns, before CoUninitialize. Each string
+    // COM hands back is copied, then freed once with CoTaskMemFree.
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
             return;

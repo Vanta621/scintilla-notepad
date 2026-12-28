@@ -1179,6 +1179,7 @@ pub fn local_time_date_string() -> String {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: GetLocalTime has no preconditions and returns a plain struct.
         unsafe {
             let t = GetLocalTime();
             let hour12 = match t.wHour % 12 {

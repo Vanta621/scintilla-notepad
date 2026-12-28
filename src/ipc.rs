@@ -176,9 +176,25 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// A Win32 handle this process owns, closed exactly once on drop.
+    struct OwnedHandle(HANDLE);
+
+    // SAFETY: a kernel handle is valid from any thread of its process, and the
+    // guard is the only owner, so moving it moves the duty to close it.
+    unsafe impl Send for OwnedHandle {}
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: self.0 is a valid handle that only this guard closes.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
     fn read_exact(handle: HANDLE, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
             let mut read = 0u32;
+            // SAFETY: the caller keeps handle open; buf and read are live for
+            // this synchronous (no OVERLAPPED) call.
             unsafe {
                 ReadFile(handle, Some(buf), Some(&mut read), None).map_err(io::Error::from)?;
             }
@@ -194,6 +210,8 @@ mod win {
     fn write_all(handle: HANDLE, mut buf: &[u8]) -> io::Result<()> {
         while !buf.is_empty() {
             let mut written = 0u32;
+            // SAFETY: the caller keeps handle open; buf and written are live for
+            // this synchronous (no OVERLAPPED) call.
             unsafe {
                 WriteFile(handle, Some(buf), Some(&mut written), None).map_err(io::Error::from)?;
             }
@@ -206,13 +224,7 @@ mod win {
     }
 
     pub struct InstanceOwnership {
-        handle: HANDLE,
-    }
-
-    impl Drop for InstanceOwnership {
-        fn drop(&mut self) {
-            let _ = unsafe { CloseHandle(self.handle) };
-        }
+        _mutex: OwnedHandle,
     }
 
     /// Acquire the per-user named mutex that marks the primary instance.
@@ -223,19 +235,19 @@ mod win {
         let name = mutex_name_for_user(user);
         let wide_name = wide(&name);
         // SAFETY: wide_name is a NUL-terminated UTF-16 buffer that stays
-        // alive for the synchronous call; the returned handle is owned by
-        // the InstanceOwnership wrapper and closed exactly once on drop.
+        // alive for the synchronous call; the returned handle goes straight
+        // into an OwnedHandle below.
         let result = unsafe { CreateMutexW(None, false, PCWSTR(wide_name.as_ptr())) };
         match result {
             Ok(handle) => {
                 // SAFETY: no intervening API call since CreateMutexW, so
                 // GetLastError still reports that call's status.
                 let last = unsafe { GetLastError() };
+                let mutex = OwnedHandle(handle);
                 if last == ERROR_ALREADY_EXISTS {
-                    let _ = unsafe { CloseHandle(handle) };
                     Ownership::AlreadyOwned
                 } else {
-                    Ownership::Owned(InstanceOwnership { handle })
+                    Ownership::Owned(InstanceOwnership { _mutex: mutex })
                 }
             }
             Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ownership::AlreadyOwned,
@@ -243,12 +255,12 @@ mod win {
         }
     }
 
-    fn create_pipe_instance(wide_name: &[u16]) -> HANDLE {
+    fn create_pipe_instance(wide_name: &[u16]) -> io::Result<OwnedHandle> {
         // SAFETY: wide_name is the NUL-terminated buffer built by wide()
         // and outlives this synchronous call. nMaxInstances=1 makes the
         // pipe itself single-instance: a second creator fails outright
         // instead of load-balancing with the first.
-        unsafe {
+        let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide_name.as_ptr()),
                 PIPE_ACCESS_INBOUND,
@@ -259,7 +271,11 @@ mod win {
                 0,
                 None,
             )
+        };
+        if handle.is_invalid() {
+            return Err(io::Error::last_os_error());
         }
+        Ok(OwnedHandle(handle))
     }
 
     /// Create the first pipe instance synchronously (single instance),
@@ -271,54 +287,45 @@ mod win {
         tx: Sender<IpcRequest>,
     ) -> io::Result<std::thread::JoinHandle<()>> {
         let wide_name = wide(pipe_name);
-        let first = create_pipe_instance(&wide_name);
-        if first.is_invalid() {
-            let err = io::Error::last_os_error();
-            return Err(match err.raw_os_error() {
-                // 183 = ERROR_ALREADY_EXISTS, 231 = ERROR_PIPE_BUSY,
-                // 5 = ERROR_ACCESS_DENIED (name taken past max instances).
-                Some(183 | 231 | 5) => io::Error::new(io::ErrorKind::AlreadyExists, "pipe owned"),
-                _ => err,
-            });
-        }
+        let first = create_pipe_instance(&wide_name).map_err(|err| match err.raw_os_error() {
+            // 183 = ERROR_ALREADY_EXISTS, 231 = ERROR_PIPE_BUSY,
+            // 5 = ERROR_ACCESS_DENIED (name taken past max instances).
+            Some(183 | 231 | 5) => io::Error::new(io::ErrorKind::AlreadyExists, "pipe owned"),
+            _ => err,
+        })?;
 
         let name = pipe_name.to_owned();
-        // HANDLE wraps a raw pointer and is not Send; move its integer
-        // form across and rebuild it on the serve thread.
-        let first_raw = first.0 as usize;
+        // If the spawn fails, the closure is dropped and closes the instance.
         std::thread::Builder::new()
             .name("scintilla-ipc".to_owned())
             .spawn(move || {
-                let mut server = HANDLE(first_raw as *mut std::ffi::c_void);
+                let mut server = first;
                 loop {
-                    if unsafe { ConnectNamedPipe(server, None) }.is_err() {
-                        let _ = unsafe { CloseHandle(server) };
-                        server = create_pipe_instance(&wide(&name));
-                        if server.is_invalid() {
-                            return;
-                        }
-                        continue;
-                    }
-                    // Read one length-prefixed frame.
-                    let mut header = [0u8; 4];
-                    if read_exact(server, &mut header).is_ok() {
-                        let len = u32::from_le_bytes(header) as usize;
-                        let mut payload = vec![0u8; len.min(1_000_000)];
-                        if len <= 1_000_000
-                            && read_exact(server, &mut payload).is_ok()
-                            && let Some(req) =
-                                decode(&[header.as_slice(), payload.as_slice()].concat())
-                            && tx.send(req).is_err()
-                        {
-                            let _ = unsafe { CloseHandle(server) };
-                            return;
+                    // SAFETY: server holds an open pipe instance for the whole
+                    // call, which blocks because no OVERLAPPED is passed.
+                    if unsafe { ConnectNamedPipe(server.0, None) }.is_ok() {
+                        // Read one length-prefixed frame.
+                        let mut header = [0u8; 4];
+                        if read_exact(server.0, &mut header).is_ok() {
+                            let len = u32::from_le_bytes(header) as usize;
+                            let mut payload = vec![0u8; len.min(1_000_000)];
+                            if len <= 1_000_000
+                                && read_exact(server.0, &mut payload).is_ok()
+                                && let Some(req) =
+                                    decode(&[header.as_slice(), payload.as_slice()].concat())
+                                && tx.send(req).is_err()
+                            {
+                                return;
+                            }
                         }
                     }
-                    let _ = unsafe { CloseHandle(server) };
-                    server = create_pipe_instance(&wide(&name));
-                    if server.is_invalid() {
-                        return;
-                    }
+                    // The pipe allows one instance, so the old one must close
+                    // before the next is created.
+                    drop(server);
+                    server = match create_pipe_instance(&wide(&name)) {
+                        Ok(next) => next,
+                        Err(_closed) => return,
+                    };
                 }
             })
     }
@@ -331,6 +338,8 @@ mod win {
         };
         for _ in 0..10 {
             let wide_name = wide(pipe_name);
+            // SAFETY: wide_name is NUL-terminated and outlives this synchronous
+            // call; the returned handle is wrapped in an OwnedHandle below.
             let handle = match unsafe {
                 CreateFileW(
                     PCWSTR(wide_name.as_ptr()),
@@ -342,7 +351,7 @@ mod win {
                     None,
                 )
             } {
-                Ok(h) => h,
+                Ok(h) => OwnedHandle(h),
                 Err(e) => {
                     if e.code() == ERROR_PIPE_BUSY.to_hresult() {
                         std::thread::sleep(Duration::from_millis(100));
@@ -351,9 +360,7 @@ mod win {
                     return false;
                 }
             };
-            let ok = write_all(handle, &bytes).is_ok();
-            let _ = unsafe { CloseHandle(handle) };
-            return ok;
+            return write_all(handle.0, &bytes).is_ok();
         }
         false
     }
@@ -448,6 +455,18 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("server should receive request");
         assert_eq!(got, req);
+
+        // The server closes its single instance and opens the next one; a
+        // second request only arrives if that order holds.
+        let delivered = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            try_send(&name, &req)
+        });
+        assert!(delivered, "server should accept a second client");
+        let again = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server should receive the second request");
+        assert_eq!(again, req);
     }
 
     #[test]

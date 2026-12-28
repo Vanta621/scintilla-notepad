@@ -63,6 +63,9 @@ pub fn installed_families() -> Vec<String> {
         font_type: u32,
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> i32 {
+        // SAFETY: GDI passes a LOGFONTW valid for this callback (null is
+        // rejected), and lparam is the Vec that installed_families lends to the
+        // synchronous enumeration, with no other access while it runs.
         unsafe {
             if lpelfe.is_null() {
                 return 0;
@@ -84,6 +87,8 @@ pub fn installed_families() -> Vec<String> {
     }
 
     let mut families: Vec<String> = Vec::new();
+    // SAFETY: the screen DC is released before the block ends; logfont and
+    // families outlive EnumFontFamiliesExW, which calls back synchronously.
     unsafe {
         let hdc = GetDC(None);
         if !hdc.is_invalid() {

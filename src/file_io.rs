@@ -156,6 +156,7 @@ fn append_log_timestamp(text: &mut Rope, stamp: &str) {
 
 #[cfg(windows)]
 fn log_timestamp_now() -> String {
+    // SAFETY: GetLocalTime has no preconditions and returns a plain struct.
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     // Classic Notepad .LOG format: M/D/YYYY h:mm:ss AM/PM (locale US).
     let hour12 = match t.wHour {
