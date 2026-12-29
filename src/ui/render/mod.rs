@@ -80,6 +80,7 @@ impl RootView {
         self.open_menu = None;
         self.recent_sub_open = false;
         self.context_menu = None;
+        self.tab_menu = None;
         self.settings_popover = None;
         self.middle_autoscroll = None;
         self.middle_autoscroll_animating = false;
@@ -93,6 +94,34 @@ impl gpui::Render for RootView {
         let palette = self.palette;
         let settings = self.settings();
         let collapsed = self.sidebar_collapsed;
+
+        // The confirm modal owns the keyboard while it is up, and hands it
+        // back when it goes, however it was opened or answered.
+        if self.pending_confirm.is_some() {
+            if !self.confirm_focus.is_focused(window) {
+                window.focus(&self.confirm_focus.clone(), cx);
+            }
+        } else if self.confirm_focus.is_focused(window) {
+            self.restore_editor_focus(window, cx);
+        }
+
+        if std::mem::take(&mut self.save_waits_for_paint) {
+            let view = cx.entity().downgrade();
+            // Registered while this frame is built, so it runs once the frame
+            // is up. The dialog then opens from a task, not from inside the
+            // frame callback, where its message loop would re-enter painting.
+            window.on_next_frame(move |_window, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |_, cx| {
+                        cx.spawn(async move |view, cx| {
+                            // An error means the window closed meanwhile.
+                            view.update(cx, |v, cx| v.pump_save_queue(cx)).ok();
+                        })
+                        .detach();
+                    });
+                }
+            });
+        }
 
         let mut root = div()
             .flex()
@@ -221,6 +250,21 @@ impl gpui::Render for RootView {
                         .position(pos)
                         .snap_to_window_with_margin(px(8.0))
                         .child(self.render_context_menu(menu_state, cx)),
+                )
+                .priority(2),
+            );
+        }
+
+        if let Some(menu) = self.tab_menu
+            && self.stage == Stage::Editor
+        {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .position(menu.pos)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(self.render_tab_menu(menu, cx)),
                 )
                 .priority(2),
             );
@@ -361,8 +405,8 @@ impl gpui::Render for RootView {
             );
         }
 
-        if let Some(pending) = self.pending_confirm.clone() {
-            root = root.child(self.render_confirm_dialog(pending, cx));
+        if let Some(tab_id) = self.pending_confirm {
+            root = root.child(self.render_confirm_dialog(tab_id, cx));
         }
 
         if self.license_open && self.stage == Stage::Settings {

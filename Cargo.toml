@@ -1,7 +1,14 @@
+[workspace]
+members = ["setup"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
 [package]
 name = "scintilla-notepad"
-version = "0.1.1"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 publish = false
 license = "MIT"
 description = "Scintilla Notepad — a plain-text Windows notepad replacement (Rust + GPUI)"

@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "scintilla-notepad"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4404,6 +4404,14 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "windows 0.62.2",
+ "winresource",
+]
+
+[[package]]
+name = "scintilla-setup"
+version = "0.2.0"
+dependencies = [
  "windows 0.62.2",
  "winresource",
 ]

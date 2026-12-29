@@ -190,16 +190,18 @@ fn tab_init_from_snap(snap: &TabSnap, snapshot_text: Rope) -> TabInit {
     let (saved_text, saved_encoding, saved_eol, disk_modified, disk_len) = match &snap.path {
         // Restore reads the baseline without a fresh .LOG timestamp: the
         // snapshot already holds the one appended when the tab opened.
-        Some(path) => match file_io::load_file_for_restore(path) {
-            Ok(loaded) => (
-                loaded.text,
-                loaded.encoding,
-                loaded.eol,
-                loaded.modified,
-                loaded.len,
-            ),
-            Err(_) => (Rope::new(), encoding, eol, None, 0),
-        },
+        Some(path) => {
+            match file_io::load_file_for_restore(path).map(|loaded| loaded.keeping(encoding)) {
+                Ok(loaded) => (
+                    loaded.text,
+                    loaded.encoding,
+                    loaded.eol,
+                    loaded.modified,
+                    loaded.len,
+                ),
+                Err(_) => (Rope::new(), encoding, eol, None, 0),
+            }
+        }
         None => (Rope::new(), encoding, eol, None, 0),
     };
     TabInit {
@@ -611,6 +613,10 @@ fn main() {
     };
 
     let shared = Shared::new(store.clone(), settings.clone(), recent, spell, Some(ipc_rx));
+    let _accent_watcher = scintilla_notepad::theme::AccentWatcher::spawn();
+    if let Some(watcher) = &_accent_watcher {
+        scintilla_notepad::ui::lock_shared(&shared).accent_generation = watcher.generation();
+    }
 
     // Initial windows: always restore the remembered session first.
     // Files given on the command line open in an additional window
@@ -797,6 +803,36 @@ mod tests {
             "intentionally emptied dirty file must restore empty"
         );
         assert_eq!(specs[0].tabs[0].saved_text, "on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_windows_1252_tabs_stay_windows_1252_and_clean() {
+        let dir = std::env::temp_dir().join(format!(
+            "scintilla-main-test-{}-cp1252restore",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        for (name, disk, text) in [
+            ("ascii.txt", &b"plain"[..], "plain"),
+            ("latin.txt", &b"caf\xE9"[..], "café"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, disk).expect("seed");
+            let snap = TabSnap {
+                path: Some(path),
+                snapshot_file: None,
+                encoding: "Windows-1252".to_owned(),
+                eol: "LF".to_owned(),
+                cursor: 0,
+                scroll_line: 0,
+            };
+            let init = tab_init_from_snap(&snap, text.into());
+            assert_eq!(init.encoding, Encoding::Windows1252, "{name}");
+            assert_eq!(init.saved_encoding, Encoding::Windows1252, "{name}");
+            assert_eq!(init.saved_text, text, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

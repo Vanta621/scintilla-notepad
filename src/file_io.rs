@@ -32,12 +32,19 @@ pub enum Encoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Windows1252,
 }
 
 impl Encoding {
     /// Every encoding the editor can read and write, in menu order.
-    pub fn all() -> [Self; 4] {
-        [Self::Utf8, Self::Utf8Bom, Self::Utf16Le, Self::Utf16Be]
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Utf8,
+            Self::Utf8Bom,
+            Self::Utf16Le,
+            Self::Utf16Be,
+            Self::Windows1252,
+        ]
     }
 
     pub fn label(self) -> &'static str {
@@ -46,6 +53,7 @@ impl Encoding {
             Self::Utf8Bom => "UTF-8 with BOM",
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
+            Self::Windows1252 => "Windows-1252",
         }
     }
 
@@ -55,6 +63,7 @@ impl Encoding {
             "UTF-8 with BOM" => Some(Self::Utf8Bom),
             "UTF-16 LE" => Some(Self::Utf16Le),
             "UTF-16 BE" => Some(Self::Utf16Be),
+            "Windows-1252" => Some(Self::Windows1252),
             _ => None,
         }
     }
@@ -140,6 +149,21 @@ pub struct LoadedFile {
     pub eol: LineEnding,
     pub modified: Option<SystemTime>,
     pub len: u64,
+}
+
+impl LoadedFile {
+    /// For a re-read of a file already held in `previous`. ASCII text is
+    /// the same bytes in UTF-8 and Windows-1252, so detection cannot tell
+    /// them apart and the file stays what it was.
+    pub fn keeping(mut self, previous: Encoding) -> Self {
+        if previous == Encoding::Windows1252
+            && self.encoding == Encoding::Utf8
+            && self.text.len_bytes() == self.text.len_chars()
+        {
+            self.encoding = previous;
+        }
+        self
+    }
 }
 
 /// Classic Notepad `.LOG` behaviour: when the first line is exactly
@@ -388,6 +412,7 @@ mod tests {
                 Encoding::Utf16Le => assert!(raw.starts_with(&[0xFF, 0xFE])),
                 Encoding::Utf16Be => assert!(raw.starts_with(&[0xFE, 0xFF])),
                 Encoding::Utf8 => assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF])),
+                Encoding::Windows1252 => unreachable!("not in this table"),
             }
             match eol {
                 LineEnding::Crlf => assert!(
@@ -423,6 +448,73 @@ mod tests {
         // Unknown labels are rejected, not silently mapped.
         assert!(serde_json::from_str::<Encoding>("\"KOI8-R\"").is_err());
         assert!(serde_json::from_str::<LineEnding>("\"CR\"").is_err());
+    }
+
+    #[test]
+    fn windows_1252_keeps_its_bytes_and_line_ending_through_a_save() {
+        let dir = temp_dir("cp1252");
+        for (name, raw, eol) in [
+            (
+                "crlf.txt",
+                &b"caf\xE9 \x80\r\nna\xEFve\r\n"[..],
+                LineEnding::Crlf,
+            ),
+            ("lf.txt", &b"caf\xE9 \x80\nna\xEFve\n"[..], LineEnding::Lf),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, raw).expect("seed");
+            let loaded = load_file(&path).expect("load");
+            assert_eq!(loaded.encoding, Encoding::Windows1252);
+            assert_eq!(loaded.eol, eol);
+            assert_eq!(loaded.text, "café €\nnaïve\n");
+            save_file_atomic(&path, &loaded.text, loaded.encoding, loaded.eol).expect("save");
+            assert_eq!(fs::read(&path).expect("read"), raw);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_would_lose_a_character_is_refused_and_writes_nothing() {
+        let dir = temp_dir("lossy");
+        let path = dir.join("kept.txt");
+        fs::write(&path, b"caf\xE9\r\n").expect("seed");
+        for (text, code, place) in [
+            ("ok\nab漢", "U+6F22", "line 2, column 3"),
+            ("\u{80}", "U+0080", "line 1, column 1"),
+        ] {
+            let err = save_file_atomic(
+                &path,
+                &Rope::from_str(text),
+                Encoding::Windows1252,
+                LineEnding::Crlf,
+            )
+            .expect_err("unrepresentable");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let message = err.to_string();
+            for part in [code, place, "UTF-8"] {
+                assert!(message.contains(part), "{part} missing: {message}");
+            }
+            assert_eq!(fs::read(&path).expect("read"), b"caf\xE9\r\n");
+            assert!(temp_file_entries(&dir).is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reread_keeps_windows_1252_only_while_the_bytes_allow_it() {
+        let dir = temp_dir("keeping");
+        let path = dir.join("held.txt");
+        let reread = |bytes: &[u8], previous| {
+            fs::write(&path, bytes).expect("write");
+            load_file(&path).expect("load").keeping(previous).encoding
+        };
+        let held = Encoding::Windows1252;
+        assert_eq!(reread(b"plain", held), held, "ASCII could be either");
+        assert_eq!(reread("é".as_bytes(), held), Encoding::Utf8, "now UTF-8");
+        assert_eq!(reread(b"\xE9", held), held);
+        assert_eq!(reread(b"plain", Encoding::Utf8), Encoding::Utf8);
+        assert_eq!(reread(b"\xFF\xFEa\0", held), Encoding::Utf16Le);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

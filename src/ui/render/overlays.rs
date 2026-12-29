@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use super::super::editor::EditorElement;
-use super::super::root_view::{ContextMenu, MenuKind, RootView, SaveCompletion};
+use super::super::root_view::{ContextMenu, MenuKind, RootView};
 use super::super::text_field::TextField;
 use super::tabs::GEAR_SVG;
 
@@ -26,28 +26,27 @@ pub(super) fn clone_context_menu(menu: &ContextMenu) -> ContextMenu {
 }
 
 impl RootView {
+    /// What the confirm dialog asks: always about one tab.
+    pub(crate) fn confirm_message(&self, tab_id: u64) -> String {
+        let name = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.display_name())
+            .unwrap_or_default();
+        format!("Save changes to {name}?")
+    }
+
     pub(super) fn render_confirm_dialog(
         &mut self,
-        pending: SaveCompletion,
+        tab_id: u64,
         cx: &mut Context<Self>,
     ) -> gpui::Deferred {
         let palette = self.palette;
-        let message = match &pending {
-            SaveCompletion::CloseTabs(ids) => {
-                let names: Vec<String> = ids
-                    .iter()
-                    .filter_map(|id| self.tabs.iter().find(|t| t.id == *id))
-                    .map(|t| t.display_name().to_string())
-                    .collect();
-                format!("Save changes to {}?", names.join(", "))
-            }
-            SaveCompletion::CloseWindow => {
-                let n = self.tabs.iter().filter(|t| t.dirty).count();
-                format!("Save changes to {n} unsaved tab(s)?")
-            }
-        };
+        let message = self.confirm_message(tab_id);
         let save_btn = div()
             .id("confirm-save")
+            .debug_selector(|| "confirm-save".to_owned())
             .px_3()
             .py_1()
             .rounded_md()
@@ -60,6 +59,7 @@ impl RootView {
             .on_click(cx.listener(|v, _e, _w, cx| v.confirm_save(cx)));
         let dont_save_btn = div()
             .id("confirm-dont-save")
+            .debug_selector(|| "confirm-dont-save".to_owned())
             .px_3()
             .py_1()
             .rounded_md()
@@ -73,6 +73,7 @@ impl RootView {
             .on_click(cx.listener(|v, _e, w, cx| v.confirm_dont_save(w, cx)));
         let cancel_btn = div()
             .id("confirm-cancel")
+            .debug_selector(|| "confirm-cancel".to_owned())
             .px_3()
             .py_1()
             .rounded_md()
@@ -84,10 +85,9 @@ impl RootView {
             .hover(|s| s.bg(palette.menu))
             .child("Cancel")
             .on_click(cx.listener(|v, _e, w, cx| {
-                if v.pending_confirm.take().is_some() {
+                if v.cancel_confirm(cx) {
                     cx.stop_propagation();
                     v.restore_editor_focus(w, cx);
-                    cx.notify();
                 }
             }));
         let card = div()
@@ -109,6 +109,8 @@ impl RootView {
                 div()
                     .text_size(px(13.0))
                     .text_color(palette.text_dim)
+                    // A very long file name stays inside the card.
+                    .overflow_hidden()
                     .child(message),
             )
             .child(

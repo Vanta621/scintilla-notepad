@@ -2,6 +2,9 @@
 //! tokens. Style and mode are independent axes; `Palette::for_theme`
 //! resolves the combination.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gpui::{Rgba, WindowAppearance, rgb, rgba};
 use serde::{Deserialize, Serialize};
 
@@ -234,6 +237,288 @@ fn read_windows_accent() -> WindowsAccent {
     WindowsAccent::default()
 }
 
+/// Watches the Windows accent and DWM registry keys using
+/// `RegNotifyChangeKeyValue` and increments `generation` whenever the live
+/// Windows accent color or title-bar prevalence actually changes.
+///
+/// Sleeps inside `WaitForMultipleObjects` at 0% idle CPU and exits cleanly
+/// when dropped via a dedicated manual-reset shutdown event.
+pub struct AccentWatcher {
+    generation: Arc<AtomicU64>,
+    #[cfg(windows)]
+    stop_event: Option<win_watch::OwnedHandle>,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AccentWatcher {
+    /// Start watching the live Windows accent keys. Returns `None` if the
+    /// platform does not support watching or neither registry key could be
+    /// opened (the app continues normally using the startup accent).
+    pub fn spawn() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            Self::spawn_keys(
+                &[
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+                    r"Software\Microsoft\Windows\DWM",
+                ],
+                true,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    pub fn generation(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.generation)
+    }
+
+    #[cfg(windows)]
+    fn spawn_keys(subkeys: &[&str], filter_by_accent: bool) -> Option<Self> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, RegOpenKeyExW,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        use windows::core::PCWSTR;
+
+        let stop_raw = {
+            // SAFETY: null security attributes and unnamed manual-reset event.
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?
+        };
+        let stop_handle = win_watch::OwnedHandle(stop_raw);
+        let stop_for_thread = win_watch::SharedEvent(stop_raw);
+
+        let mut watches: Vec<(win_watch::OwnedRegKey, win_watch::OwnedHandle)> = Vec::new();
+        for subkey in subkeys {
+            let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut key = HKEY::default();
+            // SAFETY: `wide` is NUL-terminated and `key` receives the opened handle.
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wide.as_ptr()),
+                    Some(0),
+                    KEY_NOTIFY,
+                    &mut key,
+                )
+            };
+            if status.is_ok()
+                && let Ok(ev) = {
+                    // SAFETY: unnamed manual-reset event.
+                    unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                }
+            {
+                watches.push((win_watch::OwnedRegKey(key), win_watch::OwnedHandle(ev)));
+            }
+        }
+        if watches.is_empty() {
+            return None;
+        }
+
+        let generation = Arc::new(AtomicU64::new(0));
+        let gen_for_thread = Arc::clone(&generation);
+        let ready_raw = {
+            // SAFETY: unnamed manual-reset event used only to confirm initial
+            // `RegNotifyChangeKeyValue` arming before `spawn_keys` returns.
+            unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?
+        };
+        let ready_handle = win_watch::OwnedHandle(ready_raw);
+        let ready_for_thread = win_watch::SharedEvent(ready_raw);
+
+        let thread = std::thread::Builder::new()
+            .name("scintilla-accent-watch".to_owned())
+            .spawn(move || {
+                win_watch::watch_loop(
+                    watches,
+                    stop_for_thread,
+                    ready_for_thread,
+                    gen_for_thread,
+                    filter_by_accent,
+                );
+            })
+            .ok()?;
+
+        // Wait briefly for the watcher thread to arm its initial notifications
+        // so callers (and tests) never race a write before registration.
+        // SAFETY: `ready_handle.0` is a valid event handle owned by this frame.
+        unsafe {
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(ready_handle.0, 2000);
+        }
+        drop(ready_handle);
+
+        // Keep `SetEvent` referenced for Drop; compiler sees usage in Drop impl.
+        let _ = (HANDLE::default(), SetEvent);
+        Some(Self {
+            generation,
+            stop_event: Some(stop_handle),
+            thread: Some(thread),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AccentWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop_event {
+            // SAFETY: `stop.0` is a valid event handle that stays open until
+            // after `thread.join()` completes below.
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(stop.0) };
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // Close the stop event only after the watcher thread has exited.
+        self.stop_event.take();
+    }
+}
+
+#[cfg(windows)]
+mod win_watch {
+    use super::{AtomicU64, Ordering, read_windows_accent};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Registry::{
+        HKEY, REG_NOTIFY_CHANGE_LAST_SET, RegCloseKey, RegNotifyChangeKeyValue,
+    };
+    use windows::Win32::System::Threading::{
+        INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
+
+    /// Coalesce burst writes from Windows Settings into one repaint.
+    const COALESCE_MS: u32 = 50;
+
+    pub(super) struct OwnedHandle(pub HANDLE);
+    // SAFETY: Win32 event handles are kernel objects valid across threads in
+    // the same process; ownership transfers uniquely into the watcher or Drop.
+    unsafe impl Send for OwnedHandle {}
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is uniquely owned by this guard.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub(super) struct OwnedRegKey(pub HKEY);
+    // SAFETY: Win32 HKEY kernel handles are valid across threads in the same process.
+    unsafe impl Send for OwnedRegKey {}
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is uniquely owned by this guard.
+                let _ = unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    /// Non-owning handle view whose underlying `OwnedHandle` is guaranteed to
+    /// outlive the watcher thread (joined before closing in `AccentWatcher::drop`).
+    #[derive(Clone, Copy)]
+    pub(super) struct SharedEvent(pub HANDLE);
+    // SAFETY: Win32 event handles are safe to wait on / signal from any thread
+    // while kept open by the parent `OwnedHandle`.
+    unsafe impl Send for SharedEvent {}
+
+    fn arm(key: HKEY, event: HANDLE) -> bool {
+        // SAFETY: `event` is a valid manual-reset event handle.
+        let _ = unsafe { ResetEvent(event) };
+        // SAFETY: `key` is a valid HKEY opened with `KEY_NOTIFY` and `event`
+        // stays alive for the lifetime of the thread.
+        unsafe {
+            RegNotifyChangeKeyValue(key, false, REG_NOTIFY_CHANGE_LAST_SET, Some(event), true)
+                .is_ok()
+        }
+    }
+
+    pub(super) fn watch_loop(
+        watches: Vec<(OwnedRegKey, OwnedHandle)>,
+        stop: SharedEvent,
+        ready: SharedEvent,
+        generation: Arc<AtomicU64>,
+        filter_by_accent: bool,
+    ) {
+        let mut armed = false;
+        for (key, ev) in &watches {
+            if arm(key.0, ev.0) {
+                armed = true;
+            }
+        }
+        // SAFETY: `ready.0` is valid until `spawn_keys` receives this signal.
+        let _ = unsafe { SetEvent(ready.0) };
+        if !armed {
+            return;
+        }
+
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(1 + watches.len());
+        handles.push(stop.0);
+        for (_, ev) in &watches {
+            handles.push(ev.0);
+        }
+
+        let mut last_accent = if filter_by_accent {
+            Some(read_windows_accent())
+        } else {
+            None
+        };
+
+        loop {
+            // SAFETY: all handles in `handles` stay valid for the full loop
+            // (`stop` is closed only after `join()` in `AccentWatcher::drop`).
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            // Index 0 is the shutdown event; any unexpected wait result exits cleanly.
+            if idx == 0 || idx >= handles.len() {
+                break;
+            }
+
+            // Coalesce burst registry writes, staying interruptible by shutdown.
+            // SAFETY: `stop.0` is a valid event handle.
+            if unsafe { WaitForSingleObject(stop.0, COALESCE_MS) } == WAIT_OBJECT_0 {
+                break;
+            }
+
+            // Re-arm every triggered watch before sampling so changes during
+            // sampling are never missed.
+            let mut any_armed = false;
+            for (key, ev) in &watches {
+                // SAFETY: `ev.0` is a valid event handle.
+                let signalled = unsafe { WaitForSingleObject(ev.0, 0) } == WAIT_OBJECT_0;
+                if signalled {
+                    if arm(key.0, ev.0) {
+                        any_armed = true;
+                    }
+                } else {
+                    any_armed = true;
+                }
+            }
+
+            let changed = match &mut last_accent {
+                Some(prev) => {
+                    let now = read_windows_accent();
+                    if now != *prev {
+                        *prev = now;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
+            if changed {
+                generation.fetch_add(1, Ordering::Release);
+            }
+            if !any_armed {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     /// Editor canvas.
@@ -246,6 +531,9 @@ pub struct Palette {
     pub active_card: Rgba,
     /// Settings inputs, menus.
     pub menu: Rgba,
+    /// Hover highlight for rows inside `menu` surfaces (dropdowns, context
+    /// menus, popovers). Always contrasts perceptibly against `menu`.
+    pub menu_hover: Rgba,
     pub border: Rgba,
     pub text: Rgba,
     pub text_dim: Rgba,
@@ -291,6 +579,7 @@ impl Palette {
                 card: rgb(0xfafcfd),
                 active_card: rgb(0xffffff),
                 menu: rgb(0xfafcfd),
+                menu_hover: rgb(0xe2eef3),
                 border: rgb(0xc8dbe3),
                 text: rgb(0x0a1a22),
                 text_dim: rgb(0x4a6572),
@@ -307,6 +596,7 @@ impl Palette {
                 card: rgb(0x112029),
                 active_card: rgb(0x162e3b),
                 menu: rgb(0x112029),
+                menu_hover: rgb(0x1c3544),
                 border: rgb(0x23475b),
                 text: rgb(0xf0fafd),
                 text_dim: rgb(0x88adbd),
@@ -323,6 +613,7 @@ impl Palette {
                 card: rgb(0x0c161d),
                 active_card: rgb(0x12232f),
                 menu: rgb(0x0c161d),
+                menu_hover: rgb(0x162936),
                 border: rgb(0x23475b),
                 text: rgb(0xf0fafd),
                 text_dim: rgb(0x88adbd),
@@ -339,6 +630,7 @@ impl Palette {
                 card: rgb(0x202023),
                 active_card: rgb(0x28282c),
                 menu: rgb(0x1c1c1f),
+                menu_hover: rgb(0x2a2a2f),
                 border: rgb(0x484851),
                 text: rgb(0xfef9f1),
                 text_dim: rgb(0xb3a894),
@@ -355,6 +647,7 @@ impl Palette {
                 card: rgb(0x141311),
                 active_card: rgb(0x201e1a),
                 menu: rgb(0x151412),
+                menu_hover: rgb(0x24221e),
                 border: rgb(0x484851),
                 text: rgb(0xfef9f1),
                 text_dim: rgb(0xb3a894),
@@ -379,6 +672,7 @@ impl Palette {
                 card: rgb(0xe7dfd0),
                 active_card: rgb(0xfffaf0),
                 menu: rgb(0xfbf7ee),
+                menu_hover: rgb(0xe7dfd0),
                 border: rgb(0xd8cdb8),
                 text: rgb(0x2b2620),
                 text_dim: rgb(0x7a6f5c),
@@ -411,6 +705,7 @@ impl Palette {
                 card: rgb(0x2d2d2d),
                 active_card: rgb(0x383838),
                 menu: rgb(0x2c2c2c),
+                menu_hover: rgb(0x383838),
                 border: rgb(0x3d3d3d),
                 text: rgb(0xffffff),
                 text_dim: rgb(0xa8a8a8),
@@ -437,6 +732,7 @@ impl Palette {
                 card: rgb(0xfbfbfb),
                 active_card: rgb(0xffffff),
                 menu: rgb(0xfcfcfc),
+                menu_hover: rgb(0xefefef),
                 border: rgb(0xe5e5e5),
                 text: rgb(0x1a1a1a),
                 text_dim: rgb(0x5c5c5c),
@@ -619,5 +915,90 @@ mod tests {
             Palette::for_theme(ThemeStyle::System, ThemeKind::Oled),
             Palette::for_theme(ThemeStyle::System, ThemeKind::Dark)
         );
+    }
+
+    #[test]
+    fn menu_hover_contrasts_visibly_with_menu_in_every_palette() {
+        for style in ThemeStyle::all() {
+            for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Oled] {
+                let p = Palette::for_theme(style, kind);
+                let delta = (p.menu_hover.r - p.menu.r)
+                    .abs()
+                    .max((p.menu_hover.g - p.menu.g).abs())
+                    .max((p.menu_hover.b - p.menu.b).abs());
+                assert!(
+                    delta >= 0.04,
+                    "{style:?}/{kind:?}: menu_hover {:?} is too close to menu {:?} (delta {delta:.4})",
+                    p.menu_hover,
+                    p.menu
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accent_watcher_notifies_on_registry_write_and_stops_cleanly() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, RegCloseKey,
+            RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey = format!(r"Software\ScintillaTest\AccentWatch-{}", std::process::id());
+        let wide_subkey: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_val: Vec<u16> = "Probe\0".encode_utf16().collect();
+
+        let mut hkey = HKEY::default();
+        // SAFETY: isolated test subkey under HKCU\Software\ScintillaTest.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_subkey.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            )
+        };
+        assert!(status.is_ok(), "create test key: {status:?}");
+
+        let watcher = AccentWatcher::spawn_keys(&[&subkey], false).expect("spawn watcher");
+        let gen_counter = watcher.generation();
+        assert_eq!(gen_counter.load(Ordering::Acquire), 0);
+
+        let data: u32 = 42;
+        // SAFETY: writing a 4-byte DWORD to the isolated test key.
+        let write_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(wide_val.as_ptr()),
+                Some(0),
+                REG_DWORD,
+                Some(&data.to_le_bytes()),
+            )
+        };
+        assert!(write_status.is_ok(), "write test value: {write_status:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gen_counter.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            gen_counter.load(Ordering::Acquire) >= 1,
+            "watcher must bump generation after registry write"
+        );
+
+        // Drop must signal the stop event and join promptly without hanging.
+        drop(watcher);
+        // SAFETY: close and delete only the isolated test key created above.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide_subkey.as_ptr()));
+        }
     }
 }

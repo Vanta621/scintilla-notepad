@@ -127,6 +127,11 @@ if ($PSCmdlet.ShouldProcess($appPathKey, 'Remove App Paths entry')) {
     Remove-RegKey $appPathKey
 }
 
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scintilla'
+if ($PSCmdlet.ShouldProcess($uninstallKey, 'Remove Installed apps entry')) {
+    Remove-RegKey $uninstallKey
+}
+
 if ($PSCmdlet.ShouldProcess($shortcutPath, 'Remove Start Menu shortcut')) {
     Remove-Item -LiteralPath $shortcutPath -ErrorAction SilentlyContinue
 }

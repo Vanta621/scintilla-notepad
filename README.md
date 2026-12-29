@@ -65,9 +65,11 @@
   (cool oceanic) across **System**, **Light**, **Dark**, and **OLED**
   (true-black OLED available on Scintilla and Lagoon).
 - **Encoding & session fidelity:** Detects and preserves `UTF-8`,
-  `UTF-8 with BOM`, `UTF-16 LE`, and `UTF-16 BE` with `CRLF` or `LF`
-  line endings, atomic crash-safe saves, external-edit detection, and
-  automatic session restore across restarts.
+  `UTF-8 with BOM`, `UTF-16 LE`, `UTF-16 BE`, and `Windows-1252` (used
+  for text files that are not valid UTF-8; binaries are refused) with
+  `CRLF` or `LF` line endings,
+  atomic crash-safe saves that refuse rather than substitute characters,
+  external-edit detection, and automatic session restore across restarts.
 - **Native printing (`Ctrl+P`):** Windows Print and Page Setup dialogs
   with classic Notepad header/footer codes (`&f`, `&p`, `&d`, `&t`,
   `&l`/`&c`/`&r`, `&&`).
@@ -102,6 +104,18 @@ account with no administrator prompt required, and registers Scintilla
 for **Open with** and **Default apps** (`.txt`, `.log`, `.md`, `.ini`,
 `.cfg`, `.json`, `.toml`, `.csv`, `.yml`, `.yaml`, `.xml`, `.rs`) plus a
 Start Menu shortcut.
+
+**One click:** build `target\dist\scintilla-setup.exe`, then run it. It
+installs or upgrades for the current user, lists Scintilla under
+**Settings → Apps → Installed apps**, and leaves an `uninstall.exe`
+beside the app.
+
+```powershell
+.\scripts\build-setup.ps1                # build the installer
+target\dist\scintilla-setup.exe /S       # install without dialogs
+```
+
+**From a checkout,** the scripts do the same:
 
 ```powershell
 .\scripts\install-user.ps1 -Build        # build, install, and register
@@ -140,6 +154,12 @@ your settings and sessions in `%APPDATA%\Scintilla`.
 | `Ctrl+Shift+C` | Copy file path |
 | `Insert` | Toggle overwrite mode |
 
+Right-click a tab for **New tab**, **Close tab**, **Close other tabs**
+and **Close tabs to the right** (**below** in the sidebar). Closing
+several unsaved tabs, or a window that has to ask, asks about each one
+by name. Cancelling a Save dialog skips just that tab; **Cancel** on the
+question stops there.
+
 Standard Windows navigation also works throughout: `Ctrl+Left/Right` by
 word, `Ctrl+Up/Down` by paragraph, `Ctrl+Home/End` to document edges,
 `Ctrl+Backspace/Delete` by word, and `Ctrl+Shift+Backspace/Delete` to
@@ -149,9 +169,9 @@ line edges (`Shift` extends selection).
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
 ```
 
 For architecture details, deliberate trade-offs, and Windows

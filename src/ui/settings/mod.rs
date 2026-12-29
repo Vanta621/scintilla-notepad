@@ -1585,6 +1585,7 @@ fn encoding_id(encoding: Encoding) -> &'static str {
         Encoding::Utf8Bom => "utf8-bom",
         Encoding::Utf16Le => "utf16-le",
         Encoding::Utf16Be => "utf16-be",
+        Encoding::Windows1252 => "windows-1252",
     }
 }
 
@@ -1593,6 +1594,7 @@ fn encoding_from_id(id: &str) -> Encoding {
         "utf8-bom" => Encoding::Utf8Bom,
         "utf16-le" => Encoding::Utf16Le,
         "utf16-be" => Encoding::Utf16Be,
+        "windows-1252" => Encoding::Windows1252,
         _ => Encoding::Utf8,
     }
 }

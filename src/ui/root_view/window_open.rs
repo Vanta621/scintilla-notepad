@@ -401,6 +401,7 @@ fn open_app_window_inner(cx: &mut App, shared: &SharedHandle, payload: OpenPaylo
                     Some(cx.observe_window_activation(window, |view, window, cx| {
                         if !window.is_window_active() {
                             view.context_menu = None;
+                            view.tab_menu = None;
                             view.tab_drop_target = None;
                             view.middle_autoscroll = None;
                             view.middle_autoscroll_animating = false;

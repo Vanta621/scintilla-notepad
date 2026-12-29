@@ -73,6 +73,21 @@ boundaries, and Windows integration details.
   last tab closes a secondary window, while closing the last tab in the
   final remaining window opens a fresh Untitled tab (matching Windows 11
   Notepad).
+- **Unsaved tabs are decided one at a time.**
+  Closing several tabs, or a window that must ask, walks the unsaved
+  ones: each is brought on screen and asked about by name. Clean tabs
+  of a tab close go at once; a window close removes nothing until every
+  tab is answered, so Cancel loses nothing, including what was already
+  answered Don't Save. Cancel or Esc on the question stops the walk.
+- **Declining a save is quiet; failing one is reported.**
+  Cancelling the Save As dialog or the changed-on-disk prompt drops that
+  tab only. A tab close and Save All go on to the next; a window close
+  cannot finish without the tab, so it stops. A failed save is shown,
+  summarised as first and count, and follows the same rule. Because the
+  system dialog blocks the window, it opens only after the frame showing
+  its tab has been painted.
+- **A tab's context menu acts on that tab, not the active one.**
+  Its clean targets close in one session write.
 - **Very long lines are displayed in pieces.**
   Lines over 8,192 characters are split across multiple visual rows even
   with word wrap off because shaping cost scales with line length. The
@@ -88,10 +103,28 @@ boundaries, and Windows integration details.
   timestamp line. Session restore reloads the baseline without appending
   a fresh timestamp (`load_file_for_restore`), so restored tabs are not
   marked dirty.
-- **Encodings are a closed set.**
-  Only UTF-8, UTF-8 with BOM, and UTF-16 LE/BE are loaded and saved.
-  Legacy ANSI/Windows-1252 files return a clear load error rather than
-  guessing.
+- **Encodings are a closed set (D7).**
+  UTF-8, UTF-8 with BOM, UTF-16 LE/BE and Windows-1252. The contract:
+  - A stated encoding is never second-guessed. A BOM states one, and so
+    does a caller that declares one: bytes that do not fit it are an
+    error naming it.
+  - With no BOM and nothing declared, the file is read as UTF-8 (in
+    parallel from 16 MiB). If it is not valid UTF-8, it is read again
+    from the start as Windows-1252, and the status bar says so.
+  - Windows-1252 follows WHATWG, the five unassigned bytes keeping their
+    C1 controls, so all 256 bytes survive a round trip. As in every
+    encoding, line breaks are written back in one style.
+  - A save never substitutes. A character Windows-1252 cannot hold
+    refuses the save, names it with its line and column, and leaves the
+    file on disk as it was.
+  - ASCII is the same bytes in both, so a tab held as Windows-1252 stays
+    so when a reload or session restore finds only ASCII. A Windows-1252
+    file that also happens to be valid UTF-8 outside ASCII opens as
+    UTF-8; detection cannot know better.
+  - Every byte sequence is valid Windows-1252, so the automatic fallback
+    refuses a file that holds a NUL byte: it is binary, and normalising
+    its line breaks on save would corrupt it. A declared Windows-1252
+    still takes all 256 bytes. NULs in valid UTF-8 are unaffected.
 - **Spell check scans a bounded window around the viewport.**
   Only the active tab is scanned, from 50 lines above the viewport to
   end of file (up to 200,000 characters), on a background COM worker
@@ -127,10 +160,28 @@ boundaries, and Windows integration details.
     `.md`, `.ini`, `.cfg`, `.json`, `.toml`, `.csv`, `.yml`, `.yaml`,
     `.xml`, and `.rs`, Default-apps `Capabilities`, `App Paths`, and a
     Start Menu shortcut.
-  - The Rust binary itself never writes to the registry.
+  - The application itself never writes to the registry.
   - `-BinaryOnly` swaps the executable and preserves the previous build
     as `scintilla-notepad.previous.exe`. Both install and uninstall
     scripts support `-WhatIf`.
+- **Setup program (`setup/`):** a separate crate that depends only on
+  `windows`, with the same per-user registrations as the script plus the
+  `Uninstall\Scintilla` entry for Settings → Apps.
+  - `scripts/build-setup.ps1` builds both programs and has the setup
+    program append the application and a checksummed footer to a copy of
+    itself (`target/dist/scintilla-setup.exe`). Packing is a separate
+    step because Cargo cannot order one binary's build after another's.
+  - The part before the application is installed as `uninstall.exe`. A
+    running program cannot delete itself, so it leaves a windowless `cmd`
+    behind that removes it after it exits, with the paths passed as
+    environment variables.
+  - It never elevates (`asInvoker`), never touches `UserChoice` and
+    never redirects `notepad.exe`. Uninstall removes only the files it
+    installed and keeps `%APPDATA%\Scintilla` unless asked.
+  - `/S` installs or uninstalls without dialogs (exit 2 if Scintilla is
+    running); `--wipe-data` also removes settings and sessions.
+    `--test-root <folder>` confines everything to that folder and a key
+    under `HKCU\Software\ScintillaTest`, which is how the tests run.
 
 ## Architecture
 

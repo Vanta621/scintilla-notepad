@@ -290,7 +290,7 @@ fn external_drop_is_ignored_while_confirm_modal_is_open(cx: &mut gpui::TestAppCo
     std::fs::write(&path, "dropped").expect("seed");
     cx.update(|window, cx| {
         root.update(cx, |view, cx| {
-            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            view.pending_confirm = Some(view.tabs[0].id);
             assert!(
                 !view.handle_external_paths(vec![path.clone()], window, cx),
                 "a drop behind the modal is refused"
@@ -651,7 +651,7 @@ fn tab_transfer_preserves_undo_history_and_blocks_during_save_or_modal(
             view.save_in_flight = true;
             assert!(!view.can_transfer_tab(moved_id));
             view.save_in_flight = false;
-            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            view.pending_confirm = Some(moved_id);
             assert!(!view.can_transfer_tab(moved_id));
             view.pending_confirm = None;
             assert!(view.can_transfer_tab(moved_id));
@@ -884,7 +884,7 @@ fn discard_race_older_inflight_save_cannot_resurrect_discarded_tab_or_window(
     // User clicks "Don't save" on Tab B.
     vcx.update(|window, cx| {
         root.update(cx, |view, cx| {
-            view.pending_confirm = Some(SaveCompletion::CloseTabs(vec![tab_b_id]));
+            view.close_tab_by_id(tab_b_id, window, cx);
             view.confirm_dont_save(window, cx);
         });
     });
@@ -944,7 +944,7 @@ fn discard_race_older_inflight_save_cannot_resurrect_discarded_tab_or_window(
     // User closes Window 2 with "Don't save".
     vcx.cx.update(|cx| {
         let _ = win_2_handle.update(cx, |view, window, cx| {
-            view.pending_confirm = Some(SaveCompletion::CloseWindow);
+            view.begin_window_close(cx);
             view.confirm_dont_save(window, cx);
         });
     });
@@ -979,7 +979,7 @@ fn discard_race_older_inflight_save_cannot_resurrect_discarded_tab_or_window(
 
     vcx.update(|window, cx| {
         root.update(cx, |view, cx| {
-            view.pending_confirm = Some(SaveCompletion::CloseTabs(vec![blocked_tab_id]));
+            view.close_tab_by_id(blocked_tab_id, window, cx);
             view.confirm_dont_save(window, cx);
         });
     });

@@ -217,10 +217,10 @@ fn edits_made_during_a_save_stay_unsaved(cx: &mut gpui::TestAppContext) {
     let (root, cx) = setup_root_view(cx);
     save_fixture(cx, &root, &path);
     let id = cx.read_entity(&root, |v, _| v.tabs[0].id);
-    cx.update(|_w, cx| {
+    cx.update(|w, cx| {
         root.update(cx, |v, cx| {
-            let close = SaveCompletion::CloseTabs(vec![id]);
-            v.begin_save_tabs(vec![(id, false)], Some(close), cx);
+            v.close_tab_by_id(id, w, cx);
+            v.confirm_save(cx);
             // The save is on its way; this edit is not part of it.
             v.tabs[0].buffer.insert_text("later ");
             v.tabs[0].refresh_dirty();
@@ -241,14 +241,14 @@ fn a_failed_save_does_not_close_the_tab(cx: &mut gpui::TestAppContext) {
     let (root, cx) = setup_root_view(cx);
     save_fixture(cx, &root, &path);
     let id = cx.read_entity(&root, |v, _| v.tabs[0].id);
-    cx.update(|_w, cx| {
+    cx.update(|w, cx| {
         root.update(cx, |v, cx| {
             // The folder does not exist, so the write must fail; the
             // answered conflict prompt lets the save reach it.
             v.tabs[0].path = Some(dir.join("missing").join("doc.txt"));
             v.save_conflict_confirmed = Some(id);
-            let close = SaveCompletion::CloseTabs(vec![id]);
-            v.begin_save_tabs(vec![(id, false)], Some(close), cx);
+            v.close_tab_by_id(id, w, cx);
+            v.confirm_save(cx);
         });
     });
     cx.run_until_parked();

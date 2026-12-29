@@ -2,10 +2,12 @@
 //! plumbing. Rendering lives in `super::render`.
 
 mod clipboard;
+mod close;
 mod find_goto;
 mod printing;
 mod scroll;
 mod session_tick;
+mod tab_menu;
 mod tabs_io;
 mod track_hold;
 mod window_open;
@@ -89,10 +91,34 @@ pub enum SidebarDrag {
     PullOpen,
 }
 
-#[derive(Clone)]
-pub enum SaveCompletion {
-    CloseTabs(Vec<u64>),
-    CloseWindow,
+/// What a [`CloseWalk`] is closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseScope {
+    /// Chosen tabs, each closed as soon as it is decided.
+    Tabs { several: bool },
+    /// The whole window: nothing goes until every tab is decided.
+    Window,
+}
+
+/// A close being decided one unsaved tab at a time.
+#[derive(Clone, Debug)]
+pub struct CloseWalk {
+    pub scope: CloseScope,
+    /// Unsaved tabs not yet decided; the front one is asked about or saving.
+    pub waiting: std::collections::VecDeque<u64>,
+    /// Window close: tabs answered Don't Save, with the buffer version
+    /// given up. They stay on screen until the window goes.
+    pub discarded: Vec<(u64, u64)>,
+}
+
+/// One queued save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveRequest {
+    pub tab_id: u64,
+    /// Ask where to save even when the tab has a path.
+    pub force_dialog: bool,
+    /// The close walk is waiting on this one.
+    pub closing: bool,
 }
 
 /// What closing a window must do to the persisted session. Pure
@@ -263,6 +289,18 @@ pub struct ContextMenu {
     /// dismisses automatically on typing).
     pub spell_only: bool,
 }
+
+/// Right-click menu of one tab, in whichever strip it was opened from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabContextMenu {
+    pub tab_id: u64,
+    pub pos: Point<gpui::Pixels>,
+    pub is_sidebar: bool,
+}
+
+/// Asks where to save, given a proposed name; `None` when the user cancels.
+/// A field so tests never open the system dialog.
+pub(crate) type SaveDialog = std::rc::Rc<dyn Fn(&str) -> Option<PathBuf>>;
 
 pub struct TabInit {
     pub path: Option<PathBuf>,
@@ -453,6 +491,10 @@ pub struct RootView {
     pub drag_word: Option<(usize, usize)>,
     pub banner: Option<Banner>,
     pub context_menu: Option<ContextMenu>,
+    pub tab_menu: Option<TabContextMenu>,
+    pub(crate) save_dialog: SaveDialog,
+    /// The next Save As dialog waits for the frame that shows its tab.
+    pub(crate) save_waits_for_paint: bool,
     pub force_close: bool,
     pub session_dirty_at: Option<Instant>,
     /// First time the session became dirty since the last save, so nonstop
@@ -483,6 +525,10 @@ pub struct RootView {
     /// OS light/dark appearance of this window; `ThemeKind::System`
     /// resolves against it and the observer below keeps it current.
     pub appearance: gpui::WindowAppearance,
+    /// Shared generation counter bumped by `AccentWatcher` on Windows accent
+    /// registry changes; checked lock-free on each tick.
+    pub(crate) accent_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) seen_accent_gen: u64,
     _appearance_sub: Option<gpui::Subscription>,
     /// Closes transient menus when the window loses activation.
     _activation_sub: Option<gpui::Subscription>,
@@ -510,17 +556,19 @@ pub struct RootView {
     /// Painted bounds of the Recent Files submenu row, captured the
     /// same way; the submenu attaches to these.
     pub recent_row_bounds: Option<Bounds<gpui::Pixels>>,
-    pub save_queue: std::collections::VecDeque<(u64, bool)>,
+    pub save_queue: std::collections::VecDeque<SaveRequest>,
     pub save_in_flight: bool,
-    pub pending_completion: Option<SaveCompletion>,
+    /// Closing tabs or the window, one unsaved tab at a time.
+    pub close_walk: Option<CloseWalk>,
+    pub(super) save_batch_errors: Vec<String>,
     /// Set while a save waits for the external-change decision.
     pub pending_save_conflict: Option<SaveConflict>,
     /// Tab id the user answered Overwrite for, so its queued save skips
     /// the on-disk check exactly once.
     pub save_conflict_confirmed: Option<u64>,
-    /// An async reload from the conflict prompt is running; the queue
-    /// resumes (or aborts) when it lands.
-    pub resume_queue_after_reload: bool,
+    /// The queued save whose conflict prompt asked for a reload; the
+    /// queue resumes when the load lands.
+    pub(crate) reload_for: Option<SaveRequest>,
     /// Re-entrancy guard: one print/page-setup dialog per window at a
     /// time (the dialog is modal to this window).
     pub print_dialog_open: bool,
@@ -528,7 +576,7 @@ pub struct RootView {
     pub print_rx: Option<std::sync::mpsc::Receiver<crate::printing::PrintTaskResult>>,
     /// In-app confirm modal target; `Some` while the modal is shown and
     /// doubles as the re-entrancy guard for close requests.
-    pub pending_confirm: Option<SaveCompletion>,
+    pub pending_confirm: Option<u64>,
     pub confirm_focus: FocusHandle,
     /// Background search in progress; replacing it cancels the old one.
     pub find_job: Option<find_goto::FindJob>,
@@ -585,7 +633,14 @@ impl RootView {
         maximized: bool,
         initial_error: Option<String>,
     ) -> Self {
-        let settings = crate::ui::lock_shared(&shared).settings.clone();
+        let (settings, accent_generation) = {
+            let s = crate::ui::lock_shared(&shared);
+            (
+                s.settings.clone(),
+                std::sync::Arc::clone(&s.accent_generation),
+            )
+        };
+        let seen_accent_gen = accent_generation.load(std::sync::atomic::Ordering::Acquire);
         if tabs.is_empty() {
             tabs.push(Self::make_untitled_tab(&shared));
         }
@@ -666,6 +721,9 @@ impl RootView {
             drag_word: None,
             banner,
             context_menu: None,
+            tab_menu: None,
+            save_dialog: std::rc::Rc::new(tabs_io::system_save_dialog),
+            save_waits_for_paint: false,
             force_close: false,
             session_dirty_at: None,
             session_first_dirty_at: None,
@@ -690,6 +748,8 @@ impl RootView {
             tabs_scroll_animating: false,
             sidebar_close_pad: 0.0,
             appearance: gpui::WindowAppearance::default(),
+            accent_generation,
+            seen_accent_gen,
             _appearance_sub: None,
             _activation_sub: None,
             status_menu: None,
@@ -708,10 +768,11 @@ impl RootView {
             recent_row_bounds: None,
             save_queue: std::collections::VecDeque::new(),
             save_in_flight: false,
-            pending_completion: None,
+            close_walk: None,
+            save_batch_errors: Vec::new(),
             pending_save_conflict: None,
             save_conflict_confirmed: None,
-            resume_queue_after_reload: false,
+            reload_for: None,
             print_dialog_open: false,
             print_rx: None,
             pending_confirm: None,
@@ -851,6 +912,7 @@ impl RootView {
         // The menu's spell target belongs to the tab that was active
         // when it opened; a switch (keyboard included) invalidates it.
         self.context_menu = None;
+        self.tab_menu = None;
         self.scroll_active_tab_into_view();
         self.mark_session_dirty();
         cx.notify();
@@ -1128,7 +1190,7 @@ impl RootView {
     /// or outside the editor stage. Menu-item clicks clear their
     /// overlay before dispatching, so they pass this guard.
     pub(crate) fn has_blocking_context_menu(&self) -> bool {
-        self.context_menu.as_ref().is_some_and(|m| !m.spell_only)
+        self.tab_menu.is_some() || self.context_menu.as_ref().is_some_and(|m| !m.spell_only)
     }
 
     pub(crate) fn edit_blocked(&self) -> bool {
@@ -1139,7 +1201,12 @@ impl RootView {
     }
 
     pub fn restore_editor_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stage == Stage::Editor && !self.find_open && !self.goto_open {
+        // The confirm dialog keeps the focus it took, so Enter still answers it.
+        if self.pending_confirm.is_none()
+            && self.stage == Stage::Editor
+            && !self.find_open
+            && !self.goto_open
+        {
             let fh = self.focus_handle.clone();
             window.focus(&fh, cx);
         }

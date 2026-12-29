@@ -19,8 +19,7 @@ use crate::spellcheck::{
 };
 
 use super::{
-    CloseAction, RootView, SaveCompletion, Stage, Tab, decide_close, open_app_window,
-    open_window_from_paths,
+    CloseAction, RootView, Stage, Tab, decide_close, open_app_window, open_window_from_paths,
 };
 
 /// Longest word autocorrect looks at; anything longer is not prose.
@@ -504,6 +503,20 @@ impl RootView {
         self.tick_polls(window, cx);
         self.poll_print_task(cx);
 
+        let accent_gen = self
+            .accent_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if accent_gen != self.seen_accent_gen {
+            self.seen_accent_gen = accent_gen;
+            if self.settings().theme_style == crate::theme::ThemeStyle::System {
+                let prev = self.palette;
+                self.refresh_palette();
+                if self.palette != prev {
+                    cx.notify();
+                }
+            }
+        }
+
         let request = {
             let s = crate::ui::lock_shared(&self.shared);
             s.ipc_rx.as_ref().and_then(|rx| rx.try_recv().ok())
@@ -789,6 +802,7 @@ impl RootView {
         if tab.dirty {
             return;
         }
+        let loaded = loaded.keeping(tab.saved_encoding);
         let cursor = tab.buffer.cursor();
         tab.buffer.set_rope(loaded.text);
         tab.buffer.collapse(cursor);
@@ -989,7 +1003,7 @@ impl RootView {
                     self.banner = Some(super::Banner::Error(format!(
                         "Could not save the session: {e}"
                     )));
-                    self.open_confirm(SaveCompletion::CloseWindow, window, cx);
+                    self.begin_window_close(cx);
                     false
                 }
                 Err(e) => {
@@ -1014,7 +1028,7 @@ impl RootView {
                 true
             }
             CloseAction::PromptSave => {
-                self.open_confirm(SaveCompletion::CloseWindow, window, cx);
+                self.begin_window_close(cx);
                 false
             }
         }

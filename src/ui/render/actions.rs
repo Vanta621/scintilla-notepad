@@ -693,9 +693,8 @@ impl RootView {
             self.stop_middle_autoscroll(cx);
             return;
         }
-        if self.pending_confirm.take().is_some() {
+        if self.cancel_confirm(cx) {
             self.restore_editor_focus(window, cx);
-            cx.notify();
             return;
         }
         if self.license_open {
@@ -705,6 +704,11 @@ impl RootView {
         }
         if self.settings_popover.is_some() {
             self.settings_popover = None;
+            cx.notify();
+            return;
+        }
+        if self.tab_menu.take().is_some() {
+            self.restore_editor_focus(window, cx);
             cx.notify();
             return;
         }
@@ -746,6 +750,7 @@ impl RootView {
     }
     pub(super) fn act_menu(&mut self, kind: MenuKind, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.tab_menu = None;
         self.open_menu = if self.open_menu == Some(kind) {
             None
         } else {

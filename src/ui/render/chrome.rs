@@ -156,9 +156,8 @@ impl RootView {
             .map(|t| t.id);
         self.banner = None;
         let Some(tab_id) = tab_id else {
-            if self.resume_queue_after_reload {
-                self.resume_queue_after_reload = false;
-                self.pump_save_queue(cx);
+            if let Some(request) = self.reload_for.take() {
+                self.after_conflict_reload(request, None, cx);
             }
             cx.notify();
             return;
@@ -178,6 +177,7 @@ impl RootView {
                         let reload_error = match loaded {
                             Ok(loaded) => {
                                 if let Some(tab) = v.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                    let loaded = loaded.keeping(tab.saved_encoding);
                                     let cursor = tab.buffer.cursor();
                                     tab.buffer.set_rope(loaded.text);
                                     tab.buffer.collapse(cursor);
@@ -196,21 +196,10 @@ impl RootView {
                             Err(e) => Some(e.to_string()),
                         };
                         v.mark_session_dirty();
-                        // A reload requested from the save-conflict prompt
-                        // resumes the paused queue; a failed reload aborts it
-                        // rather than closing a tab that was never saved.
-                        if v.resume_queue_after_reload {
-                            v.resume_queue_after_reload = false;
-                            match reload_error {
-                                None => v.pump_save_queue(cx),
-                                Some(e) => {
-                                    v.save_queue.clear();
-                                    v.pending_completion = None;
-                                    v.banner = Some(Banner::Error(format!(
-                                        "Could not reload {path_label}: {e}"
-                                    )));
-                                }
-                            }
+                        if let Some(request) = v.reload_for.take_if(|r| r.tab_id == tab_id) {
+                            let failure =
+                                reload_error.map(|e| format!("Could not reload {path_label}: {e}"));
+                            v.after_conflict_reload(request, failure, cx);
                         }
                         cx.notify();
                     });
@@ -673,7 +662,7 @@ impl RootView {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(palette.card))
+            .hover(|s| s.bg(palette.menu_hover))
             .child(label);
         if selected {
             row = row.bg(palette.active_card).text_color(palette.accent);

@@ -273,6 +273,7 @@ impl RootView {
             }
         }
         self.context_menu_scroll_handle = gpui::ScrollHandle::new();
+        self.tab_menu = None;
         self.context_menu = Some(ContextMenu {
             pos: anchor_pos,
             suggestions,
@@ -414,6 +415,7 @@ impl RootView {
         }
         let allow_hover = self.open_menu.is_none()
             && self.context_menu.is_none()
+            && self.tab_menu.is_none()
             && self.pending_confirm.is_none();
         let next_hover = if allow_hover {
             self.layout
@@ -540,6 +542,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
+        self.tab_menu = None;
         self.settings_popover = None;
         self.is_selecting = false;
         self.drag_word = None;
@@ -970,9 +973,8 @@ impl RootView {
         if self.stage != Stage::Editor {
             return;
         }
-        if self.context_menu.is_some() {
-            self.context_menu = None;
-        }
+        self.context_menu = None;
+        self.tab_menu = None;
         if event.modifiers.control {
             let delta_y = match event.delta {
                 ScrollDelta::Lines(p) => p.y,

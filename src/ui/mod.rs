@@ -151,6 +151,8 @@ pub struct Shared {
     pub active_tab_drag: Option<ActiveTabDrag>,
     /// System clipboard and the in-app copy, shared by every window.
     pub clipboard: Arc<crate::clipboard::ClipboardHub>,
+    /// Bumped by `AccentWatcher` whenever the live Windows accent changes.
+    pub accent_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Shared {
@@ -179,6 +181,7 @@ impl Shared {
             fallback_bounds: None,
             active_tab_drag: None,
             clipboard: crate::clipboard::ClipboardHub::system(),
+            accent_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }))
     }
 

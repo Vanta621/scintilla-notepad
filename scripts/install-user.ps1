@@ -7,13 +7,17 @@
     registers it under HKCU only: an Applications entry, a
     Scintilla.TextFile ProgID, OpenWithProgids for the supported
     extensions, RegisteredApplications capabilities and an App Paths
-    entry, plus a Start Menu shortcut.
+    entry, plus a Start Menu shortcut. When the setup program has been
+    built, it is copied in as uninstall.exe and Scintilla is listed under
+    Settings -> Apps -> Installed apps.
 
-    The Rust binary itself never writes the registry; everything here is
-    user-scoped and reversible with uninstall-user.ps1.
+    The application itself never writes the registry; everything here is
+    user-scoped and reversible with uninstall-user.ps1. The same
+    registrations are written by scintilla-setup.exe
+    (setup\src\install.rs): change both together.
 
 .PARAMETER Build
-    Run "cargo build --release" before installing.
+    Run "cargo build --release --workspace" before installing.
 
 .PARAMETER BinaryOnly
     Update an existing install: build, keep the installed exe as
@@ -64,13 +68,13 @@ if ($BinaryOnly -and -not (Test-Path -LiteralPath $destExe -PathType Leaf)) {
 }
 
 # --- Build or verify the release binary -----------------------------------
-if (($Build -or $BinaryOnly) -and $PSCmdlet.ShouldProcess($repoRoot, 'cargo build --release')) {
-    Write-Host 'Building the release binary...'
+if (($Build -or $BinaryOnly) -and $PSCmdlet.ShouldProcess($repoRoot, 'cargo build --release --workspace')) {
+    Write-Host 'Building the release binaries...'
     Push-Location $repoRoot
     try {
-        & cargo build --release
+        & cargo build --release --workspace
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed (exit $LASTEXITCODE)."
+            throw "cargo build --release --workspace failed (exit $LASTEXITCODE)."
         }
     }
     finally {
@@ -134,6 +138,14 @@ function Set-RegValue {
     }
 }
 
+# Explorer reads the icon from a DefaultIcon subkey. Earlier installs wrote
+# a value of that name on the key itself, which it ignores.
+function Set-RegIcon {
+    param([Parameter(Mandatory)][string]$Key)
+    Set-RegValue ($Key + '\DefaultIcon') '' ($destExe + ',0')
+    Remove-ItemProperty -LiteralPath $Key -Name 'DefaultIcon' -ErrorAction SilentlyContinue
+}
+
 # --- Install the binary ---------------------------------------------------
 if ($PSCmdlet.ShouldProcess($installDir, 'Install scintilla-notepad.exe')) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
@@ -144,7 +156,7 @@ if ($PSCmdlet.ShouldProcess($installDir, 'Install scintilla-notepad.exe')) {
 $appKey = 'HKCU:\Software\Classes\Applications\scintilla-notepad.exe'
 if ($PSCmdlet.ShouldProcess($appKey, 'Register application')) {
     Set-RegValue $appKey 'FriendlyAppName' $appName
-    Set-RegValue $appKey 'DefaultIcon' ($destExe + ',0')
+    Set-RegIcon $appKey
     Set-RegValue ($appKey + '\shell\open\command') '' $openCommand
 }
 
@@ -215,7 +227,7 @@ if ($null -ne (Get-Item -LiteralPath $appKey).GetValue('NoOpenWith')) {
 $progIdKey = 'HKCU:\Software\Classes\' + $progId
 if ($PSCmdlet.ShouldProcess($progIdKey, 'Register text-file ProgID')) {
     Set-RegValue $progIdKey '' 'Text Document'
-    Set-RegValue $progIdKey 'DefaultIcon' ($destExe + ',0')
+    Set-RegIcon $progIdKey
     Set-RegValue ($progIdKey + '\shell\open\command') '' $openCommand
 }
 
@@ -244,6 +256,31 @@ $appPathKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\scintil
 if ($PSCmdlet.ShouldProcess($appPathKey, 'Register App Paths entry')) {
     Set-RegValue $appPathKey '' $destExe
     Set-RegValue $appPathKey 'Path' $installDir
+}
+
+# --- Settings -> Apps entry -----------------------------------------------
+# It needs an uninstaller: the setup program is one under this name.
+$setupExe = Join-Path $repoRoot 'target\release\scintilla-setup.exe'
+$uninstallExe = Join-Path $installDir 'uninstall.exe'
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scintilla'
+if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+    Write-Host 'No setup program built; not listing Scintilla under Installed apps.' -ForegroundColor Yellow
+    Write-Host 'Run with -Build to include it.' -ForegroundColor Yellow
+}
+elseif ($PSCmdlet.ShouldProcess($uninstallKey, 'Register uninstaller')) {
+    Copy-Item -LiteralPath $setupExe -Destination $uninstallExe -Force
+    $uninstallCommand = '"' + $uninstallExe + '" --uninstall'
+    Set-RegValue $uninstallKey 'DisplayName' $appName
+    Set-RegValue $uninstallKey 'DisplayVersion' (Get-Item -LiteralPath $sourceExe).VersionInfo.ProductVersion
+    Set-RegValue $uninstallKey 'Publisher' 'Vanta621'
+    Set-RegValue $uninstallKey 'DisplayIcon' ($destExe + ',0')
+    Set-RegValue $uninstallKey 'InstallLocation' $installDir
+    Set-RegValue $uninstallKey 'UninstallString' $uninstallCommand
+    Set-RegValue $uninstallKey 'QuietUninstallString' ($uninstallCommand + ' /S')
+    $sizeKib = [int][math]::Ceiling(((Get-Item -LiteralPath $destExe).Length + (Get-Item -LiteralPath $uninstallExe).Length) / 1KB)
+    foreach ($entry in @{ EstimatedSize = $sizeKib; NoModify = 1; NoRepair = 1 }.GetEnumerator()) {
+        New-ItemProperty -Path $uninstallKey -Name $entry.Key -Value $entry.Value -PropertyType DWord -Force | Out-Null
+    }
 }
 
 # --- Start Menu shortcut --------------------------------------------------

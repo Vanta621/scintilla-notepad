@@ -8,7 +8,9 @@ use gpui::{
     px,
 };
 
-use super::super::root_view::{ContextMenu, MenuKind, OverlayId, RootView, open_app_window};
+use super::super::root_view::{
+    ContextMenu, MenuKind, OverlayId, RootView, TabContextMenu, open_app_window,
+};
 use super::super::*;
 
 impl RootView {
@@ -242,7 +244,8 @@ impl RootView {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(palette.card))
+                        .when(self.recent_sub_open, |d| d.bg(palette.menu_hover))
+                        .hover(|s| s.bg(palette.menu_hover))
                         .on_mouse_move(cx.listener(|v, _e, _w, cx| {
                             if !v.recent_sub_open {
                                 v.recent_sub_open = true;
@@ -313,7 +316,7 @@ impl RootView {
                                                     .py_1()
                                                     .rounded_md()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(palette.card))
+                                                    .hover(|s| s.bg(palette.menu_hover))
                                                     .child(name)
                                                     .on_click(cx.listener(
                                                         move |v, _e, window, cx| {
@@ -336,7 +339,7 @@ impl RootView {
                                                 .py_1()
                                                 .rounded_md()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(palette.card))
+                                                .hover(|s| s.bg(palette.menu_hover))
                                                 .child("Clear Recent")
                                                 .on_click(cx.listener(|v, _e, _w, cx| {
                                                     v.open_menu = None;
@@ -615,6 +618,47 @@ impl RootView {
         menu
     }
 
+    pub(super) fn render_tab_menu(&mut self, menu: TabContextMenu, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette;
+        let mut col = div()
+            .debug_selector(|| "tab-menu".to_owned())
+            .flex()
+            .flex_col()
+            .min_w(px(230.0))
+            .p_1()
+            .rounded(px(8.0))
+            .bg(palette.menu)
+            .border_1()
+            .border_color(palette.border)
+            .shadow(crate::ui::tooltip::popover_shadow())
+            .text_size(px(13.0))
+            .occlude()
+            // Any button: a right press on another tab then opens its menu.
+            .on_mouse_down_out(cx.listener(|v, _e: &MouseDownEvent, _w, cx| {
+                v.tab_menu = None;
+                cx.notify();
+            }));
+        for (position, entry) in self.tab_menu_entries(menu).into_iter().enumerate() {
+            if position == 1 {
+                col = col.child(div().h(px(1.0)).bg(palette.border).my_1());
+            }
+            let (action, tab_id, id) = (entry.action, menu.tab_id, entry.id);
+            col = col.child(
+                menu_row(
+                    id,
+                    entry.label.to_owned(),
+                    entry.shortcut.to_owned(),
+                    palette,
+                    cx,
+                    entry.enabled,
+                    move |v, w, cx| v.run_tab_menu_action(tab_id, action, w, cx),
+                )
+                .debug_selector(move || id.to_owned()),
+            );
+        }
+        col
+    }
+
     pub(super) fn render_context_menu(
         &mut self,
         menu_state: ContextMenu,
@@ -669,7 +713,7 @@ impl RootView {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .hover(|s| s.bg(palette.card))
+                        .hover(|s| s.bg(palette.menu_hover))
                         .child(label)
                         .on_click(cx.listener(move |v, _e, w, cx| {
                             v.context_menu = None;
@@ -728,7 +772,7 @@ impl RootView {
                             .py_1()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|s| s.bg(palette.card))
+                            .hover(|s| s.bg(palette.menu_hover))
                             .child(label)
                             .on_click(cx.listener(move |v, _e, w, cx| {
                                 v.context_menu = None;
@@ -942,7 +986,7 @@ fn menu_row(
                 .child(shortcut),
         );
     if enabled {
-        row = row.cursor_pointer().hover(|s| s.bg(palette.card));
+        row = row.cursor_pointer().hover(|s| s.bg(palette.menu_hover));
     } else {
         row = row.text_color(palette.text_dim);
     }
@@ -960,6 +1004,7 @@ fn menu_row(
         v.open_menu = None;
         v.recent_sub_open = false;
         v.context_menu = None;
+        v.tab_menu = None;
         f(v, w, cx);
         v.restore_editor_focus(w, cx);
     }))

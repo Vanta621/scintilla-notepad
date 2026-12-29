@@ -2,11 +2,14 @@
 //! grouped into focused submodules.
 
 mod clipboard;
+mod close_walk;
 mod context_menu;
 mod find_and_goto;
 mod large_documents;
+mod save_queue;
 mod scroll_and_drag;
 mod settings_and_layout;
+mod tab_menu;
 mod tabs_and_io;
 mod track_hold;
 mod window_bounds;
@@ -46,11 +49,23 @@ fn tab(path: Option<PathBuf>, text: &str) -> Tab {
     }
 }
 
+/// A config folder for this test alone. Tests run in parallel, and two
+/// writing one session manifest fail each other's writes.
+fn own_config_dir() -> PathBuf {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace(':', "-");
+    let dir = std::env::temp_dir().join("scintilla-view-tests").join(test);
+    std::fs::create_dir_all(&dir).expect("create the test config folder");
+    dir
+}
+
 fn setup_root_view(
     cx: &mut gpui::TestAppContext,
 ) -> (gpui::Entity<RootView>, &mut gpui::VisualTestContext) {
     let shared = crate::ui::Shared::new(
-        crate::session::SessionStore::new(std::env::temp_dir()),
+        crate::session::SessionStore::new(own_config_dir()),
         crate::session::Settings::default(),
         crate::session::RecentState::default(),
         None,
@@ -85,7 +100,7 @@ fn setup_root_view_with_text(
     text: String,
 ) -> (gpui::Entity<RootView>, &mut gpui::VisualTestContext) {
     let shared = crate::ui::Shared::new(
-        crate::session::SessionStore::new(std::env::temp_dir()),
+        crate::session::SessionStore::new(own_config_dir()),
         crate::session::Settings::default(),
         crate::session::RecentState::default(),
         None,

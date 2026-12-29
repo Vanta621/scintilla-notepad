@@ -8,7 +8,7 @@ use crate::file_io;
 use crate::session::OpenMode;
 
 use super::{
-    Banner, RootView, SaveCompletion, SaveConflict, SaveJob, SaveOutcome, Stage, Tab, TabInit,
+    Banner, RootView, SaveConflict, SaveJob, SaveOutcome, SaveRequest, Stage, Tab, TabInit,
     open_app_window_with_tab, open_window_from_paths,
 };
 
@@ -28,6 +28,16 @@ fn trim_closed_tabs(closed: &mut Vec<TabInit>) {
         keep += 1;
     }
     closed.drain(..closed.len() - keep);
+}
+
+/// The system Save As dialog. Blocks until answered.
+pub(super) fn system_save_dialog(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Save As")
+        .set_file_name(name)
+        .add_filter("Text files", &["txt", "md", "rs", "log", "json", "toml"])
+        .add_filter("All files", &["*"])
+        .save_file()
 }
 
 /// Fixed vertical stride (62px row + 4px gap) of a sidebar tab item.
@@ -82,11 +92,12 @@ impl RootView {
     /// Remove a tab unconditionally and push a snapshot to `closed_tabs`.
     /// Returns `true` when that removed the window's last tab (caller must
     /// close the window instead of spawning a blank tab).
-    fn force_close_tab(&mut self, id: u64) -> bool {
+    pub(super) fn force_close_tab(&mut self, id: u64) -> bool {
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
             return self.tabs.is_empty();
         };
         self.context_menu = None;
+        self.tab_menu = None;
         let active_id = self.active_tab().map(|t| t.id);
         let snap = Self::snapshot_tab(&self.tabs[pos]);
         self.closed_tabs.push(snap);
@@ -117,74 +128,6 @@ impl RootView {
         false
     }
 
-    /// Close this window after its last clean/saved tab was explicitly closed
-    /// (Windows 11 Notepad behaviour). Synchronously persists a new session
-    /// generation excluding this window (or clears the session when it is the
-    /// last window); on write failure, closes anyway since nothing unsaved is
-    /// being discarded and hands the error + retry to a surviving window.
-    fn close_window_after_last_tab(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if let Err(e) = self.save_session_excluding(true, &[], cx) {
-            self.report_session_error_to_peer(format!("Could not update session: {e}"), cx);
-        }
-        if !self.settings().remember_session && cx.windows().len() <= 1 {
-            let store = crate::ui::lock_shared(&self.shared).store.clone();
-            let _ = store.clear_session();
-        }
-        self.session_dirty_at = None;
-        self.session_first_dirty_at = None;
-        self.force_close = true;
-        if let Some(w) = window {
-            w.remove_window();
-        } else if let Some(handle) = self.window_handle {
-            let _ = handle.update(cx, |_view, w, _cx| {
-                w.remove_window();
-            });
-        }
-    }
-
-    pub fn close_tab_by_id(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_confirm.is_some() {
-            return;
-        }
-        let dirty = self
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.has_unsaved_changes())
-            .unwrap_or(false);
-        if dirty {
-            self.prompt_close_tabs(vec![id], window, cx);
-            return;
-        }
-        let empties_window = self.tabs.len() <= 1;
-        let save_err = self.save_session_excluding(empties_window, &[id], cx).err();
-        if self.force_close_tab(id) {
-            if let Some(e) = save_err {
-                self.report_session_error_to_peer(format!("Could not update session: {e}"), cx);
-            }
-            if !self.settings().remember_session && cx.windows().len() <= 1 {
-                let store = crate::ui::lock_shared(&self.shared).store.clone();
-                let _ = store.clear_session();
-            }
-            self.session_dirty_at = None;
-            self.session_first_dirty_at = None;
-            self.force_close = true;
-            window.remove_window();
-        } else if let Some(e) = save_err {
-            // Clean tab closed despite failed session write: show the error
-            // and retry autosave on the remaining tabs.
-            self.banner = Some(Banner::Error(format!("Could not update session: {e}")));
-            self.session_retry_after =
-                Some(std::time::Instant::now() + super::session_tick::SNAPSHOT_RETRY_DELAY);
-            self.mark_session_dirty();
-            cx.notify();
-        } else {
-            self.session_dirty_at = None;
-            self.session_first_dirty_at = None;
-            cx.notify();
-        }
-    }
-
     /// Whether `tab_id` can safely be moved out of this window right now.
     /// Blocks transfer while a save modal, save conflict, or active save job
     /// could otherwise deliver its outcome back to this window for a moved tab.
@@ -199,7 +142,7 @@ impl RootView {
         {
             return false;
         }
-        if self.save_queue.iter().any(|(id, _)| *id == tab_id) {
+        if self.save_queue.iter().any(|r| r.tab_id == tab_id) {
             return false;
         }
         self.tabs.iter().any(|t| t.id == tab_id)
@@ -230,6 +173,7 @@ impl RootView {
             self.banner = None;
         }
         self.context_menu = None;
+        self.tab_menu = None;
         self.sidebar_close_pad = 0.0;
         self.tabs_scroll_target = None;
 
@@ -258,6 +202,7 @@ impl RootView {
         let idx = insert_at.map_or(self.tabs.len(), |i| i.min(self.tabs.len()));
         self.tabs.insert(idx, tab);
         self.context_menu = None;
+        self.tab_menu = None;
         self.sidebar_close_pad = 0.0;
         self.tabs_scroll_target = None;
         self.stage = Stage::Editor;
@@ -346,101 +291,6 @@ impl RootView {
             cx.notify();
         }
         true
-    }
-
-    fn prompt_close_tabs(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_confirm(SaveCompletion::CloseTabs(ids), window, cx);
-    }
-
-    pub(super) fn open_confirm(
-        &mut self,
-        completion: SaveCompletion,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.pending_confirm.is_some() {
-            return;
-        }
-        self.open_menu = None;
-        self.recent_sub_open = false;
-        self.context_menu = None;
-        self.pending_confirm = Some(completion);
-        let fh = self.confirm_focus.clone();
-        window.focus(&fh, cx);
-        cx.notify();
-    }
-
-    pub fn confirm_save(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_confirm.take() else {
-            return;
-        };
-        cx.stop_propagation();
-        let jobs: Vec<(u64, bool)> = match &pending {
-            SaveCompletion::CloseTabs(ids) => ids.iter().map(|id| (*id, false)).collect(),
-            SaveCompletion::CloseWindow => self
-                .tabs
-                .iter()
-                .filter(|t| t.has_unsaved_changes())
-                .map(|t| (t.id, false))
-                .collect(),
-        };
-        self.begin_save_tabs(jobs, Some(pending), cx);
-    }
-
-    pub fn confirm_dont_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_confirm.take() else {
-            return;
-        };
-        cx.stop_propagation();
-        match pending {
-            SaveCompletion::CloseTabs(ids) => {
-                let empties_window = self.tabs.iter().all(|t| ids.contains(&t.id));
-                if let Err(e) = self.save_session_excluding(empties_window, &ids, cx) {
-                    self.banner = Some(Banner::Error(format!(
-                        "Could not update session before closing: {e}"
-                    )));
-                    cx.notify();
-                    return;
-                }
-                let mut emptied = false;
-                for id in &ids {
-                    if self.force_close_tab(*id) {
-                        emptied = true;
-                    }
-                }
-                if emptied || self.tabs.is_empty() {
-                    if !self.settings().remember_session && cx.windows().len() <= 1 {
-                        let store = crate::ui::lock_shared(&self.shared).store.clone();
-                        let _ = store.clear_session();
-                    }
-                    self.session_dirty_at = None;
-                    self.session_first_dirty_at = None;
-                    self.force_close = true;
-                    window.remove_window();
-                } else {
-                    self.session_dirty_at = None;
-                    self.session_first_dirty_at = None;
-                    cx.notify();
-                }
-            }
-            SaveCompletion::CloseWindow => {
-                if let Err(e) = self.save_session_excluding(true, &[], cx) {
-                    self.banner = Some(Banner::Error(format!(
-                        "Could not update session before closing: {e}"
-                    )));
-                    cx.notify();
-                    return;
-                }
-                if !self.settings().remember_session && cx.windows().len() <= 1 {
-                    let s = crate::ui::lock_shared(&self.shared);
-                    let _ = s.store.clear_session();
-                }
-                self.session_dirty_at = None;
-                self.session_first_dirty_at = None;
-                self.force_close = true;
-                window.remove_window();
-            }
-        }
     }
 
     pub(super) fn tab_init_from_loaded(path: PathBuf, loaded: file_io::LoadedFile) -> TabInit {
@@ -625,38 +475,63 @@ impl RootView {
         cx.notify();
     }
 
-    pub fn begin_save_tabs(
-        &mut self,
-        jobs: Vec<(u64, bool)>,
-        completion: Option<SaveCompletion>,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_queue.extend(jobs);
-        if completion.is_some() {
-            self.pending_completion = completion;
-        }
+    pub fn begin_save_tabs(&mut self, jobs: Vec<(u64, bool)>, cx: &mut Context<Self>) {
+        self.start_batch_if_idle();
+        self.save_queue
+            .extend(jobs.into_iter().map(|(tab_id, force_dialog)| SaveRequest {
+                tab_id,
+                force_dialog,
+                closing: false,
+            }));
         self.pump_save_queue(cx);
+    }
+
+    /// Failures are summarised per batch: a new one starts with none.
+    pub(super) fn start_batch_if_idle(&mut self) {
+        if self.save_queue.is_empty()
+            && !self.save_in_flight
+            && self.pending_save_conflict.is_none()
+            && self.close_walk.is_none()
+        {
+            self.save_batch_errors.clear();
+        }
+    }
+
+    /// Show the first failure of the batch and how many followed.
+    pub(super) fn report_save_failure(&mut self, message: String) {
+        self.save_batch_errors.push(message);
+        let summary = match self.save_batch_errors.as_slice() {
+            [first, rest @ ..] if !rest.is_empty() => format!("{first} (+{} more)", rest.len()),
+            all => all.concat(),
+        };
+        self.banner = Some(Banner::Error(summary));
     }
 
     pub(crate) fn pump_save_queue(&mut self, cx: &mut Context<Self>) {
         if self.save_in_flight {
             return;
         }
-        loop {
-            let Some((tab_id, force_dialog)) = self.save_queue.front().copied() else {
-                self.finish_save_completion(cx);
-                return;
-            };
+        while let Some(request) = self.save_queue.front().copied() {
+            let SaveRequest {
+                tab_id,
+                force_dialog,
+                closing,
+            } = request;
             let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 self.save_queue.pop_front();
+                if closing {
+                    self.ask_about_next(None, cx);
+                }
                 continue;
             };
             if !self.tabs[idx].dirty && !force_dialog {
                 self.save_queue.pop_front();
+                if closing {
+                    self.close_walk_saved(tab_id, cx);
+                }
                 continue;
             }
             let existing_path = self.tabs[idx].path.clone();
-            let detect_existing = force_dialog || existing_path.is_none();
             // A1: a plain save must never silently clobber a file that
             // changed on disk since this tab last loaded or saved it.
             // Pause the queue and let the user decide; the job stays at
@@ -673,6 +548,7 @@ impl RootView {
                     self.tabs[idx].disk_len,
                 )
             {
+                self.show_tab(idx, cx);
                 self.pending_save_conflict = Some(SaveConflict {
                     tab_id,
                     path: existing.to_path_buf(),
@@ -681,35 +557,26 @@ impl RootView {
                 return;
             }
             self.save_conflict_confirmed = None;
-            let path = if detect_existing {
-                let current_name = self.tabs[idx].save_dialog_filename();
-                let Some(file) = rfd::FileDialog::new()
-                    .set_title("Save As")
-                    .set_file_name(&current_name)
-                    .add_filter("Text files", &["txt", "md", "rs", "log", "json", "toml"])
-                    .add_filter("All files", &["*"])
-                    .save_file()
-                else {
-                    // Dialog cancelled: the close/save sequence aborts.
-                    // Say so instead of silently dropping the completion.
-                    self.banner = Some(Banner::Error(
-                        match &self.pending_completion {
-                            Some(SaveCompletion::CloseTabs(_)) => "Save cancelled — tab left open.",
-                            Some(SaveCompletion::CloseWindow) => {
-                                "Save cancelled — window left open."
-                            }
-                            None => "Save cancelled.",
+            let path = match existing_path.filter(|_| !force_dialog) {
+                Some(path) => path,
+                None => {
+                    // The dialog blocks the window, so the tab it is about
+                    // has to be on screen first.
+                    if self.show_tab(idx, cx) {
+                        self.save_waits_for_paint = true;
+                        return;
+                    }
+                    let name = self.tabs[idx].save_dialog_filename();
+                    let Some(file) = (self.save_dialog)(&name) else {
+                        // Declined: only this tab, and quietly.
+                        self.save_queue.pop_front();
+                        if closing {
+                            self.close_walk_skip(tab_id, cx);
                         }
-                        .to_owned(),
-                    ));
-                    self.save_queue.clear();
-                    self.pending_completion = None;
-                    cx.notify();
-                    return;
-                };
-                file
-            } else {
-                existing_path.unwrap()
+                        continue;
+                    };
+                    file
+                }
             };
             let job = Self::save_job_for(&self.tabs[idx], path);
             self.save_queue.pop_front();
@@ -722,13 +589,24 @@ impl RootView {
                     .await;
                 async_cx.update(|cx| {
                     if let Some(view) = weak.upgrade() {
-                        view.update(cx, |v, cx| v.apply_save_result(outcome, cx));
+                        view.update(cx, |v, cx| v.apply_save_result(outcome, closing, cx));
                     }
                 });
             })
             .detach();
             return;
         }
+    }
+
+    /// Make a tab visible for a question about it. Returns whether that
+    /// changed what is on screen.
+    pub(super) fn show_tab(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+        if self.stage == Stage::Editor && self.active == idx {
+            return false;
+        }
+        self.stage = Stage::Editor;
+        self.set_active_tab(idx, cx);
+        true
     }
 
     /// Snapshot a queued save. The tab's own encoding and line ending are
@@ -758,7 +636,7 @@ impl RootView {
         }
     }
 
-    fn apply_save_result(&mut self, outcome: SaveOutcome, cx: &mut Context<Self>) {
+    fn apply_save_result(&mut self, outcome: SaveOutcome, closing: bool, cx: &mut Context<Self>) {
         self.save_in_flight = false;
         match &outcome.result {
             Ok((modified, len)) => {
@@ -775,78 +653,18 @@ impl RootView {
                 }
                 self.add_recent(cx, &outcome.path);
                 self.mark_session_dirty();
+                if closing {
+                    self.close_walk_saved(outcome.tab_id, cx);
+                }
             }
             Err(e) => {
-                self.banner = Some(Banner::Error(format!(
-                    "Could not save {}: {e}",
-                    outcome.path.display()
-                )));
-                // Nothing was written, so whatever waited on this save
-                // (closing the tab or window) must not happen.
-                self.save_queue.clear();
-                self.pending_completion = None;
+                self.report_save_failure(format!("Could not save {}: {e}", outcome.path.display()));
+                if closing {
+                    self.close_walk_skip(outcome.tab_id, cx);
+                }
             }
         }
         self.pump_save_queue(cx);
-        cx.notify();
-    }
-
-    fn finish_save_completion(&mut self, cx: &mut Context<Self>) {
-        let Some(completion) = self.pending_completion.take() else {
-            return;
-        };
-        let edited_since = self.tabs.iter().any(|t| {
-            t.has_unsaved_changes()
-                && match &completion {
-                    SaveCompletion::CloseTabs(ids) => ids.contains(&t.id),
-                    SaveCompletion::CloseWindow => true,
-                }
-        });
-        if edited_since {
-            self.banner = Some(Banner::Error(
-                "Left open: the text changed while it was being saved.".to_owned(),
-            ));
-            cx.notify();
-            return;
-        }
-        match completion {
-            SaveCompletion::CloseTabs(ids) => {
-                let mut emptied = false;
-                for id in &ids {
-                    if self.force_close_tab(*id) {
-                        emptied = true;
-                    }
-                }
-                if emptied || self.tabs.is_empty() {
-                    self.close_window_after_last_tab(None, cx);
-                    return;
-                }
-                self.mark_session_dirty();
-            }
-            SaveCompletion::CloseWindow => {
-                self.session_dirty_at = None;
-                self.session_first_dirty_at = None;
-                if cx.windows().len() <= 1 {
-                    if self.settings().remember_session {
-                        // Every tab was just saved to its own file.
-                        if let Err(e) = self.save_session_all(cx) {
-                            eprintln!("scintilla-notepad: session not saved on close: {e}");
-                        }
-                    } else {
-                        let s = crate::ui::lock_shared(&self.shared);
-                        let _ = s.store.clear_session();
-                    }
-                } else {
-                    self.mark_other_window_session_dirty(cx);
-                }
-                self.force_close = true;
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_view, window, _cx| {
-                        window.remove_window();
-                    });
-                }
-            }
-        }
         cx.notify();
     }
 
@@ -882,15 +700,31 @@ impl RootView {
         let Some(conflict) = self.pending_save_conflict.take() else {
             return;
         };
-        if self
+        self.reload_for = self
             .save_queue
-            .front()
-            .is_some_and(|(id, _)| *id == conflict.tab_id)
-        {
-            self.save_queue.pop_front();
-        }
-        self.resume_queue_after_reload = true;
+            .pop_front_if(|r| r.tab_id == conflict.tab_id);
         self.reload_tab_from_disk(&conflict.path, cx);
+    }
+
+    /// The reload a conflict prompt asked for has finished. A close that
+    /// was waiting on the save takes the reloaded tab as saved.
+    pub(crate) fn after_conflict_reload(
+        &mut self,
+        request: SaveRequest,
+        failure: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match failure {
+            None if request.closing => self.close_walk_saved(request.tab_id, cx),
+            None => {}
+            Some(message) => {
+                self.report_save_failure(message);
+                if request.closing {
+                    self.close_walk_skip(request.tab_id, cx);
+                }
+            }
+        }
+        self.pump_save_queue(cx);
     }
 
     /// Save As: reopen the same save with the dialog so it lands on a
@@ -900,27 +734,29 @@ impl RootView {
             return;
         };
         self.dismiss_external_banner_for(&conflict.path);
-        if self
+        if let Some(request) = self
             .save_queue
-            .front()
-            .is_some_and(|(id, _)| *id == conflict.tab_id)
+            .front_mut()
+            .filter(|r| r.tab_id == conflict.tab_id)
         {
-            self.save_queue.pop_front();
-            self.save_queue.push_front((conflict.tab_id, true));
+            request.force_dialog = true;
         }
         self.pump_save_queue(cx);
         cx.notify();
     }
 
-    /// Cancel: drop the queued saves and any close that was waiting on
-    /// them; the tabs stay open.
+    /// Cancel: this tab is not saved, quietly, and the queue carries on.
     pub(crate) fn cancel_save_conflict(&mut self, cx: &mut Context<Self>) {
-        if self.pending_save_conflict.take().is_none() {
+        let Some(conflict) = self.pending_save_conflict.take() else {
             return;
+        };
+        let request = self
+            .save_queue
+            .pop_front_if(|r| r.tab_id == conflict.tab_id);
+        if request.is_some_and(|r| r.closing) {
+            self.close_walk_skip(conflict.tab_id, cx);
         }
-        self.save_queue.clear();
-        self.pending_completion = None;
-        self.banner = Some(Banner::Error("Save cancelled.".to_owned()));
+        self.pump_save_queue(cx);
         cx.notify();
     }
 
@@ -928,14 +764,14 @@ impl RootView {
         let Some(id) = self.active_tab().map(|t| t.id) else {
             return;
         };
-        self.begin_save_tabs(vec![(id, false)], None, cx);
+        self.begin_save_tabs(vec![(id, false)], cx);
     }
 
     pub fn save_as_active(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active_tab().map(|t| t.id) else {
             return;
         };
-        self.begin_save_tabs(vec![(id, true)], None, cx);
+        self.begin_save_tabs(vec![(id, true)], cx);
     }
 
     pub fn save_all(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -945,7 +781,7 @@ impl RootView {
             .filter(|t| t.dirty)
             .map(|t| (t.id, false))
             .collect();
-        self.begin_save_tabs(jobs, None, cx);
+        self.begin_save_tabs(jobs, cx);
     }
 }
 

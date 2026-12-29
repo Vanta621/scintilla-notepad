@@ -308,6 +308,8 @@ pub(super) fn segmented_row_with_disabled(
     let mut row = div()
         .flex()
         .flex_row()
+        // More choices than fit wrap inside the column.
+        .flex_wrap()
         .gap(px(6.0))
         .id(format!("segmented-{group_id}"));
     let f = std::sync::Arc::new(f);

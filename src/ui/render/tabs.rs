@@ -72,6 +72,10 @@ impl RootView {
             })
             .collect();
         let tooltips = self.settings().tooltips;
+        // A tooltip is painted above everything, the tab's menu and the
+        // confirm modal included.
+        let tab_tips =
+            tooltips.shows_standard() && self.tab_menu.is_none() && self.pending_confirm.is_none();
         let active_id = self.active_tab().map(|t| t.id);
         let drop_target = self.tab_drop_target;
         let dragging_tab_id = crate::ui::lock_shared(&self.shared)
@@ -139,6 +143,7 @@ impl RootView {
             let drag_name = name.clone();
             let mut chip = div()
                 .id(format!("top-tab-{id}"))
+                .debug_selector(move || format!("top-tab-{id}"))
                 .relative()
                 .flex_none()
                 .flex()
@@ -174,7 +179,7 @@ impl RootView {
                             .text_color(palette.text)
                     })
                 })
-                .when(tooltips.shows_standard(), |d| {
+                .when(tab_tips, |d| {
                     d.tooltip(move |_w, cx| crate::ui::tooltip::tip(tip_label.clone(), palette, cx))
                 })
                 .cursor_pointer()
@@ -189,6 +194,13 @@ impl RootView {
                     MouseButton::Middle,
                     cx.listener(move |v: &mut RootView, _e, window, cx| {
                         v.close_tab_by_id(id, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |v: &mut RootView, e: &gpui::MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        v.open_tab_menu(id, e.position, false, cx);
                     }),
                 );
             let mut title = div()
@@ -219,7 +231,7 @@ impl RootView {
                     .cursor_pointer()
                     .child("\u{00d7}")
                     .hover(|s| s.bg(palette.card).text_color(palette.text))
-                    .when(tooltips.shows_standard(), |d| {
+                    .when(tab_tips, |d| {
                         d.tooltip(move |_w, cx| {
                             crate::ui::tooltip::tip_key("Close tab", "Ctrl+W", palette, cx)
                         })
@@ -630,6 +642,7 @@ impl RootView {
             let drag_name = name.clone();
             let mut row = div()
                 .id(format!("tab-row-{id}"))
+                .debug_selector(move || format!("tab-row-{id}"))
                 .relative()
                 .flex_none()
                 .h(px(62.0))
@@ -671,6 +684,13 @@ impl RootView {
                     MouseButton::Middle,
                     cx.listener(move |v: &mut RootView, _e, window, cx| {
                         v.close_tab_by_id(id, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |v: &mut RootView, e: &gpui::MouseDownEvent, _w, cx| {
+                        cx.stop_propagation();
+                        v.open_tab_menu(id, e.position, true, cx);
                     }),
                 );
             let mut text_col = div()
@@ -995,6 +1015,7 @@ impl RootView {
             return;
         };
         self.context_menu = None;
+        self.tab_menu = None;
         let active_id = self.active_tab().map(|t| t.id);
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
