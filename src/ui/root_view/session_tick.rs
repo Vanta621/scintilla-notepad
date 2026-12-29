@@ -368,6 +368,7 @@ impl RootView {
         }
         self.run_pending_find(window, cx);
         self.maybe_count_words(cx);
+        self.poll_clipboard(cx);
     }
 
     /// Count a large document's words off the UI thread. Edits made

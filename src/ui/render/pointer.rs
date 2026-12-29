@@ -114,6 +114,8 @@ impl RootView {
         self.pointer_pos = Some(event.position);
         let fh = self.focus_handle.clone();
         window.focus(&fh, cx);
+        // A new press ends any hold whose release never arrived.
+        self.track_hold = None;
         if event.button == MouseButton::Left
             && let Some((axis, bar, on_thumb, grab_offset_px)) = self
                 .layout
@@ -129,42 +131,9 @@ impl RootView {
                     grab_offset_px,
                 });
             } else {
-                // Track click pages by viewport-minus-overlap. No drag
-                // state is armed, so holding and moving after a track
-                // click never converts into a thumb jump — only a
-                // thumb grab drags (Windows Notepad behaviour).
-                match axis {
-                    ScrollbarAxis::Vertical => {
-                        let lh = self
-                            .layout
-                            .as_ref()
-                            .map(|l| f32::from(l.line_height))
-                            .unwrap_or_else(|| {
-                                (self.font_size_px() * crate::ui::editor::LINE_HEIGHT_FACTOR)
-                                    .max(1.0)
-                            });
-                        let page = (bar.viewport_px - 2.0 * lh).max(lh);
-                        let dy = if event.position.y < bar.thumb_bounds.top() {
-                            -page
-                        } else {
-                            page
-                        };
-                        self.scroll_by_pixels(dy, Some(window));
-                    }
-                    ScrollbarAxis::Horizontal => {
-                        let page = (bar.viewport_px * 0.9).max(24.0);
-                        let dx = if event.position.x < bar.thumb_bounds.left() {
-                            -page
-                        } else {
-                            page
-                        };
-                        if let Some(tab) = self.active_tab_mut() {
-                            let max_x = (bar.total_px - bar.viewport_px).max(0.0);
-                            tab.scroll_x = (tab.scroll_x + dx).clamp(0.0, max_x);
-                        }
-                    }
-                }
-                self.mark_session_dirty();
+                // A track press pages, and keeps paging while held. It never
+                // turns into a thumb drag.
+                self.press_scrollbar_track(axis, bar, event.position, window, cx);
             }
             cx.notify();
             return;
@@ -316,7 +285,21 @@ impl RootView {
         });
     }
 
-    pub(super) fn on_root_mouse_move(
+    pub(super) fn has_active_pointer_drag(&self) -> bool {
+        self.middle_autoscroll.is_some()
+            || self.track_hold.is_some()
+            || self.settings_scrollbar_drag.is_some()
+            || self.font_size_dragging
+            || self.sidebar_drag.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.is_selecting
+    }
+
+    /// Window-level `Capture` mouse-move handler for active drags and holds.
+    /// Runs even when the pointer drifts past the window edge (while Win32
+    /// holds `SetCapture`) or behind `.occlude()` overlays, where `div()`'s
+    /// hit-test-gated `on_mouse_move` drops events.
+    pub(super) fn on_active_drag_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
@@ -336,15 +319,19 @@ impl RootView {
             cx.notify();
             return;
         }
+        if self.track_hold.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.track_hold = None;
+            } else if self.move_track_hold(event.position) {
+                return;
+            }
+        }
         if self.settings_scrollbar_drag.is_some() {
             if self.stage != Stage::Settings || event.pressed_button != Some(MouseButton::Left) {
                 self.settings_scrollbar_drag = None;
                 cx.notify();
             }
             return;
-        }
-        if self.stage != Stage::Settings && self.settings_scrollbar_hover.take().is_some() {
-            cx.notify();
         }
         if self.font_size_dragging {
             if event.pressed_button != Some(MouseButton::Left) {
@@ -389,36 +376,58 @@ impl RootView {
             }
             return;
         }
-        if !self.is_selecting {
-            let allow_hover = self.open_menu.is_none()
-                && self.context_menu.is_none()
-                && self.pending_confirm.is_none();
-            let next_hover = if allow_hover {
-                self.layout
-                    .as_ref()
-                    .and_then(|l| l.hit_scrollbar(event.position).map(|(axis, ..)| axis))
-            } else {
-                None
+        if self.is_selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.is_selecting = false;
+                self.drag_word = None;
+                return;
+            }
+            let Some(pos) = self
+                .layout
+                .as_ref()
+                .and_then(|l| l.char_at_point(event.position))
+            else {
+                return;
             };
-            if self.scrollbar_hover != next_hover {
-                self.scrollbar_hover = next_hover;
+            self.extend_drag_selection(pos, cx);
+        }
+    }
+
+    pub(super) fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pointer_pos = Some(event.position);
+        if self.has_active_pointer_drag() {
+            return;
+        }
+        if self.stage != Stage::Settings && self.settings_scrollbar_hover.take().is_some() {
+            cx.notify();
+        }
+        if self.stage != Stage::Editor {
+            if self.scrollbar_hover.take().is_some() {
                 cx.notify();
             }
             return;
         }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.is_selecting = false;
-            self.drag_word = None;
-            return;
-        }
-        let Some(pos) = self
-            .layout
-            .as_ref()
-            .and_then(|l| l.char_at_point(event.position))
-        else {
-            return;
+        let allow_hover = self.open_menu.is_none()
+            && self.context_menu.is_none()
+            && self.pending_confirm.is_none();
+        let next_hover = if allow_hover {
+            self.layout
+                .as_ref()
+                .and_then(|l| l.hit_scrollbar(event.position).map(|(axis, ..)| axis))
+        } else {
+            None
         };
-        self.extend_drag_selection(pos, cx);
+        // Redraw on every move along a strip too: whether the thumb is
+        // highlighted depends on where on it the pointer is.
+        if self.scrollbar_hover != next_hover || next_hover.is_some() {
+            self.scrollbar_hover = next_hover;
+            cx.notify();
+        }
     }
 
     fn extend_drag_selection(&mut self, pos: usize, cx: &mut Context<Self>) {
@@ -535,6 +544,7 @@ impl RootView {
         self.is_selecting = false;
         self.drag_word = None;
         self.scrollbar_drag = None;
+        self.track_hold = None;
         self.settings_scrollbar_drag = None;
         self.middle_autoscroll = Some(MiddleAutoscroll {
             target,
@@ -690,6 +700,9 @@ impl RootView {
             self.finish_sidebar_drag(cx);
         }
         if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+        if self.track_hold.take().is_some() {
             cx.notify();
         }
     }

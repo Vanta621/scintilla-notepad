@@ -140,6 +140,52 @@ fn scrollbar_ratio_maps_unwrapped_wrapped_and_large_docs() {
     assert_eq!((line, skip, y), (598, 0, 0.0));
 }
 
+/// A line height that is not exact in binary, as real ones are not.
+const LINE_PX: f32 = 23.2;
+const VIEW_PX: f32 = 800.0;
+
+fn at_ratio(ratio: f32, lines: usize, wrap: bool, rows: usize) -> (usize, usize, f32) {
+    vertical_scroll_for_ratio(
+        ratio,
+        lines,
+        LINE_PX,
+        VIEW_PX,
+        lines as f64 * f64::from(LINE_PX),
+        None,
+        wrap,
+        |_| rows,
+    )
+}
+
+#[test]
+fn a_wrapped_thumb_drag_is_as_exact_as_an_unwrapped_one() {
+    for lines in [12_500_000, 100_000_000] {
+        for ratio in [0.001, 0.25, 0.5, 0.75, 0.999_999] {
+            let (flat, _, _) = at_ratio(ratio, lines, false, 1);
+            let (wrapped, _, _) = at_ratio(ratio, lines, true, 1);
+            // `f32` pixels are 256 apart at this size: eleven lines.
+            assert!(
+                flat.abs_diff(wrapped) <= 1,
+                "{lines} lines at {ratio}: {flat} against {wrapped}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wrapped_thumb_reaches_the_end_only_at_the_end() {
+    for lines in [12_500_000, 100_000_000] {
+        // Three rows a line: a screenful holds far fewer lines than rows.
+        let (end, _, _) = at_ratio(1.0, lines, true, 3);
+        let screen = lines - end;
+        assert!((11..=13).contains(&screen), "{screen} lines on screen");
+        let (near, _, _) = at_ratio(0.999_999, lines, true, 3);
+        assert!(near < end, "{near} is not before {end}");
+        let expected = (f64::from(0.999_999_f32) * (end as f64)) as usize;
+        assert!(near.abs_diff(expected) <= 2, "{near} against {expected}");
+    }
+}
+
 #[test]
 fn wrap_toggle_preserves_subrow_offset_and_clamps_unwrapped_eof() {
     // Sub-row scroll at skip == 0 is preserved on wrap OFF (no downward snap).
@@ -437,4 +483,56 @@ fn middle_click_on_editor_starts_autoscroll_scrolls_and_dismisses(cx: &mut gpui:
         cx.read_entity(&root, |view, _cx| view.middle_autoscroll.is_none()),
         "releasing middle button after hold-drag must end autoscroll"
     );
+}
+
+#[gpui::test]
+fn scrollbar_drag_keeps_tracking_outside_window_bounds(cx: &mut gpui::TestAppContext) {
+    let text: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+    let (root, cx) = setup_root_view_with_text(cx, text);
+    draw_root(&root, cx);
+
+    let bar = cx.read_entity(&root, |v, _| {
+        v.layout
+            .as_ref()
+            .and_then(|l| l.v_scrollbar)
+            .expect("vertical scrollbar")
+    });
+    let grab_pt = point(bar.thumb_bounds.center().x, bar.thumb_bounds.center().y);
+    cx.simulate_mouse_down(grab_pt, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(cx.read_entity(&root, |v, _| v.scrollbar_drag.is_some()));
+
+    // Drift 200 px outside the right edge of the window while pulling down:
+    // `div().on_mouse_move` is not hovered out here, so window-level Capture
+    // must keep driving the drag smoothly all the way to EOF and back to 0.
+    let outside_x = bar.hit_bounds.right() + px(200.0);
+    let below_window_y = px(bar.track_start + bar.travel_px + bar.thumb_len + 120.0);
+    cx.simulate_mouse_move(
+        point(outside_x, below_window_y),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let at_bottom = cx.read_entity(&root, |v, _| v.tabs[0].scroll_line);
+    assert!(
+        at_bottom > 4_000,
+        "dragging outside right/bottom window edge must still reach bottom (got line {at_bottom})"
+    );
+
+    // Pull back above the top edge while still 200 px outside the right edge.
+    cx.simulate_mouse_move(
+        point(outside_x, px(-120.0)),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let at_top = cx.read_entity(&root, |v, _| v.tabs[0].scroll_line);
+    assert_eq!(
+        at_top, 0,
+        "dragging outside right/top window edge must still reach line 0"
+    );
+
+    cx.simulate_mouse_up(
+        point(outside_x, px(-120.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert!(cx.read_entity(&root, |v, _| v.scrollbar_drag.is_none()));
 }

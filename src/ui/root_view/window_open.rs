@@ -174,6 +174,70 @@ pub fn open_window_from_paths_with_warning(
     .detach();
 }
 
+/// Longest the app stays alive without a window to finish a clipboard write.
+const CLIPBOARD_FLUSH_LIMIT: Duration = Duration::from_secs(30);
+const CLIPBOARD_FLUSH_POLL: Duration = Duration::from_millis(50);
+
+/// Quit when the last window closes, but only after any background copy has
+/// reached the system clipboard. A launch that arrives during that wait is
+/// opened here instead of being lost with the process.
+pub fn quit_after_last_window(cx: &mut App, shared: &SharedHandle) {
+    cx.set_quit_mode(gpui::QuitMode::Explicit);
+    let shared = shared.clone();
+    cx.on_window_closed(move |cx, _window| {
+        if cx.windows().is_empty() {
+            finish_copy_then_quit(cx, &shared);
+        }
+    })
+    .detach();
+}
+
+fn finish_copy_then_quit(cx: &mut App, shared: &SharedHandle) {
+    let hub = crate::ui::lock_shared(shared).clipboard.clone();
+    if !hub.is_writing() {
+        cx.quit();
+        return;
+    }
+    let shared = shared.clone();
+    cx.spawn(async move |async_cx| {
+        let deadline = std::time::Instant::now() + CLIPBOARD_FLUSH_LIMIT;
+        loop {
+            async_cx
+                .background_executor()
+                .timer(CLIPBOARD_FLUSH_POLL)
+                .await;
+            let done = async_cx.update(|cx| {
+                if !cx.windows().is_empty() {
+                    return true;
+                }
+                let request = {
+                    let s = crate::ui::lock_shared(&shared);
+                    s.ipc_rx.as_ref().and_then(|rx| rx.try_recv().ok())
+                };
+                if let Some(request) = request {
+                    if request.files.is_empty() {
+                        let spec = RootView::fresh_untitled_spec(&shared, Some(cx));
+                        open_app_window(cx, &shared, spec);
+                    } else {
+                        open_window_from_paths(&shared, request.files, cx);
+                    }
+                    return true;
+                }
+                if hub.is_writing() && std::time::Instant::now() < deadline {
+                    return false;
+                }
+                hub.cancel_write();
+                cx.quit();
+                true
+            });
+            if done {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 /// Bounds + maximized state of the active live window (or the most
 /// recently created live window if none is active, or the saved
 /// session fallback when cold-start file-open dropped pristine empty
@@ -340,6 +404,8 @@ fn open_app_window_inner(cx: &mut App, shared: &SharedHandle, payload: OpenPaylo
                             view.tab_drop_target = None;
                             view.middle_autoscroll = None;
                             view.middle_autoscroll_animating = false;
+                            // The release may go to another window.
+                            view.track_hold = None;
                             let wid = window.window_handle().window_id();
                             let mut s = crate::ui::lock_shared(&view.shared);
                             if s.active_tab_drag

@@ -1,16 +1,19 @@
 //! Root window view: tabs, actions, file operations, session/IPC
 //! plumbing. Rendering lives in `super::render`.
 
+mod clipboard;
 mod find_goto;
 mod printing;
 mod scroll;
 mod session_tick;
 mod tabs_io;
+mod track_hold;
 mod window_open;
 
+pub(crate) use clipboard::{CopyIntent, Transfer};
 pub use window_open::{
     open_app_window, open_app_window_with_tab, open_window_from_paths,
-    open_window_from_paths_with_warning,
+    open_window_from_paths_with_warning, quit_after_last_window,
 };
 
 #[cfg(test)]
@@ -410,9 +413,11 @@ pub struct RootView {
     pub settings_scrollbar_hover: Option<SettingsScrollbarTarget>,
     /// Two-step inline confirmation for "Reset all settings".
     pub settings_reset_armed: bool,
-    /// Zero-copy internal clipboard keyed by OS clipboard sequence number
-    /// (so in-app Ctrl+C -> Ctrl+V on huge selections is O(log N) / <1ms).
-    pub internal_clipboard: Option<(u32, ropey::Rope)>,
+    /// A large paste being read in the background.
+    pub(crate) paste_job: Option<clipboard::PasteJob>,
+    paste_serial: u64,
+    /// The clipboard note last drawn, so the tick redraws only on change.
+    shown_activity: Option<Transfer>,
     pub always_on_top: bool,
     pub zoom: f32,
     pub stage: Stage,
@@ -437,7 +442,10 @@ pub struct RootView {
     pub editor_cache: RefCell<EditorCache>,
     pub is_selecting: bool,
     pub scrollbar_drag: Option<ScrollbarDrag>,
+    /// The pointer is over this bar's strip (not necessarily on its thumb).
     pub scrollbar_hover: Option<ScrollbarAxis>,
+    /// The button is held on a scrollbar track, paging.
+    pub(crate) track_hold: Option<track_hold::TrackHold>,
     pub middle_autoscroll: Option<MiddleAutoscroll>,
     pub middle_autoscroll_animating: bool,
     /// Word range selected by a double-click, while dragging extends
@@ -620,7 +628,9 @@ impl RootView {
             settings_scrollbar_drag: None,
             settings_scrollbar_hover: None,
             settings_reset_armed: false,
-            internal_clipboard: None,
+            paste_job: None,
+            paste_serial: 0,
+            shown_activity: None,
             always_on_top: false,
             zoom: zoom.clamp(0.5, 4.0),
             stage: Stage::Editor,
@@ -650,6 +660,7 @@ impl RootView {
             is_selecting: false,
             scrollbar_drag: None,
             scrollbar_hover: None,
+            track_hold: None,
             middle_autoscroll: None,
             middle_autoscroll_animating: false,
             drag_word: None,

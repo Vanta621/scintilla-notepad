@@ -6,7 +6,7 @@ use gpui::{Context, Window, px};
 use crate::buffer::VisualRow;
 
 use super::super::editor::shaping::{RowPos, WrapKey, byte_index_of_char};
-use super::super::editor::{ScrollbarAxis, ScrollbarGeometry, layout_visual_rows};
+use super::super::editor::{ScrollbarAxis, ScrollbarGeometry, layout_visual_rows, tail_lines};
 use super::{Nav, RootView, Tab};
 
 /// Pure pixel-accurate vertical scroll stepper.
@@ -106,7 +106,7 @@ pub(crate) fn vertical_scroll_for_ratio(
     total_lines: usize,
     line_height: f32,
     viewport_h: f32,
-    total_px: f32,
+    total_px: f64,
     exact_total_rows: Option<usize>,
     wrap: bool,
     mut line_rows: impl FnMut(usize) -> usize,
@@ -115,7 +115,7 @@ pub(crate) fn vertical_scroll_for_ratio(
         return (0, 0, 0.0);
     }
     let vp = viewport_h.max(line_height);
-    let max_scroll = (total_px - vp).max(0.0);
+    let max_scroll = (total_px - f64::from(vp)).max(0.0);
     let ratio = ratio.clamp(0.0, 1.0);
     if max_scroll <= 0.0 || ratio <= 0.0 {
         return (0, 0, 0.0);
@@ -139,7 +139,7 @@ pub(crate) fn vertical_scroll_for_ratio(
             0,
             0,
             0.0,
-            ratio * max_scroll,
+            (f64::from(ratio) * max_scroll) as f32,
             line_rows,
         );
     }
@@ -155,9 +155,13 @@ pub(crate) fn vertical_scroll_for_ratio(
             line_rows,
         );
     }
-    let target_line_f = (ratio * max_scroll) / line_height;
+    // In logical lines and `f64`, matching the thumb: ratio 1 is the
+    // first line of the last screenful.
+    let view_rows = f64::from(vp) / f64::from(line_height);
+    let last_top = total_lines as f64 - tail_lines(total_lines, view_rows, &mut line_rows);
+    let target_line_f = f64::from(ratio) * last_top.max(0.0);
     let target_line = (target_line_f.floor() as usize).min(total_lines - 1);
-    let frac = (target_line_f - target_line as f32).clamp(0.0, 0.9999);
+    let frac = (target_line_f - target_line as f64).clamp(0.0, 0.9999) as f32;
     let segs = line_rows(target_line).max(1);
     let offset_in_line = frac * (segs as f32 * line_height);
     let skip = ((offset_in_line / line_height).floor() as usize).min(segs - 1);
@@ -448,7 +452,7 @@ impl RootView {
         let ratio = ratio.clamp(0.0, 1.0);
         if axis == ScrollbarAxis::Horizontal {
             if let Some(tab) = self.tabs.get_mut(self.active) {
-                let max_x = (bar.total_px - bar.viewport_px).max(0.0);
+                let max_x = (bar.total_px as f32 - bar.viewport_px).max(0.0);
                 tab.scroll_x = (ratio * max_x).clamp(0.0, max_x);
             }
             return;

@@ -474,10 +474,20 @@ impl RootView {
                         cx.notify();
                     })),
             )
-            .child(div().flex_1().min_w_0())
+            // The spacer takes what is left over, so a transfer's progress
+            // appears and goes without moving anything beside it.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .children(self.clipboard_activity().map(|t| t.to_string())),
+            )
             .child(
                 div()
                     .id("status-zoom")
+                    .debug_selector(|| "status-zoom".to_owned())
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.text_color(palette.text))

@@ -22,6 +22,7 @@ use scintilla_notepad::session::{
 use scintilla_notepad::spellcheck::SpellService;
 use scintilla_notepad::ui::root_view::{
     RootView, TabInit, WindowSpec, open_app_window, open_window_from_paths_with_warning,
+    quit_after_last_window,
 };
 use scintilla_notepad::ui::*;
 
@@ -441,12 +442,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-down", MoveLineDown, Some("Editor")),
         KeyBinding::new("ctrl-d", DuplicateLine, Some("Editor")),
         KeyBinding::new("backspace", Backspace, Some("Editor")),
+        KeyBinding::new("shift-backspace", Backspace, Some("Editor")),
         KeyBinding::new("ctrl-backspace", WordBackspace, Some("Editor")),
         KeyBinding::new("ctrl-shift-backspace", DeleteToLineStart, Some("Editor")),
         KeyBinding::new("delete", DeleteForward, Some("Editor")),
         KeyBinding::new("ctrl-delete", WordDeleteForward, Some("Editor")),
         KeyBinding::new("ctrl-shift-delete", DeleteToLineEnd, Some("Editor")),
         KeyBinding::new("ctrl-z", UndoEdit, Some("Editor")),
+        KeyBinding::new("alt-backspace", UndoEdit, Some("Editor")),
         KeyBinding::new("ctrl-y", RedoEdit, Some("Editor")),
         KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Editor")),
         KeyBinding::new("ctrl-x", CutEdit, Some("Editor")),
@@ -456,6 +459,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", SubmitField, Some("TextField")),
         // Text field editing.
         KeyBinding::new("backspace", Backspace, Some("TextField")),
+        KeyBinding::new("shift-backspace", Backspace, Some("TextField")),
         KeyBinding::new("delete", DeleteForward, Some("TextField")),
         KeyBinding::new("left", Left, Some("TextField")),
         KeyBinding::new("right", Right, Some("TextField")),
@@ -478,6 +482,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", CutEdit, Some("TextField")),
         KeyBinding::new("ctrl-v", PasteEdit, Some("TextField")),
         KeyBinding::new("ctrl-z", UndoEdit, Some("TextField")),
+        KeyBinding::new("alt-backspace", UndoEdit, Some("TextField")),
         KeyBinding::new("ctrl-y", RedoEdit, Some("TextField")),
         KeyBinding::new("ctrl-shift-z", RedoEdit, Some("TextField")),
         // Arrow-key match stepping while a find field owns focus
@@ -705,6 +710,7 @@ fn main() {
     application().run(move |cx: &mut App| {
         load_bundled_fonts(cx);
         bind_keys(cx);
+        quit_after_last_window(cx, &shared);
         for spec in initial_specs {
             open_app_window(cx, &shared, spec);
         }
@@ -1040,6 +1046,72 @@ mod tests {
         assert_eq!(
             carried.as_deref(),
             Some("Could not restore 1 unsaved tab snapshot.")
+        );
+    }
+
+    #[gpui::test]
+    fn shift_backspace_deletes_in_editor_and_text_field(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use scintilla_notepad::{session, ui};
+
+        cx.update(bind_keys);
+        let shared = ui::Shared::new(
+            session::SessionStore::new(std::env::temp_dir()),
+            session::Settings::default(),
+            session::RecentState::default(),
+            None,
+            None,
+        );
+        let mut spec = ui::root_view::RootView::fresh_untitled_spec(&shared, None);
+        spec.tabs[0].text = Rope::from_str("hello world");
+        spec.tabs[0].saved_text = Rope::from_str("hello world");
+        let (root, cx) = cx
+            .add_window_view(|_window, cx| ui::root_view::RootView::new(cx, shared.clone(), spec));
+        cx.update(|window, cx| {
+            let fh = root.read(cx).focus_handle.clone();
+            window.focus(&fh, cx);
+            root.update(cx, |v, _| v.tabs[0].buffer.set_selection(6, 11));
+        });
+        cx.simulate_keystrokes("shift-backspace");
+        assert_eq!(
+            cx.read_entity(&root, |v, _| v.tabs[0].buffer.text()),
+            "hello ",
+            "shift-backspace must delete a highlighted word in the editor"
+        );
+        cx.simulate_keystrokes("shift-backspace");
+        assert_eq!(
+            cx.read_entity(&root, |v, _| v.tabs[0].buffer.text()),
+            "hello",
+            "shift-backspace must delete backward without a selection"
+        );
+        cx.simulate_keystrokes("alt-backspace");
+        assert_eq!(
+            cx.read_entity(&root, |v, _| v.tabs[0].buffer.text()),
+            "hello ",
+            "alt-backspace must undo in the editor"
+        );
+
+        // Same behaviour in a focused TextField (Find box).
+        cx.update(|window, cx| {
+            root.update(cx, |v, cx| {
+                v.open_find(false, window, cx);
+                v.find_field
+                    .update(cx, |f, cx| f.set_text("needle", window, cx));
+                let fh = v.find_field.read(cx).focus_handle_clone();
+                window.focus(&fh, cx);
+            });
+        });
+        cx.simulate_keystrokes("shift-backspace");
+        assert_eq!(
+            cx.read_entity(&root, |v, cx| v.find_field.read(cx).text().to_owned()),
+            "needl",
+            "shift-backspace must delete in TextField"
+        );
+        cx.simulate_keystrokes("alt-backspace");
+        assert_eq!(
+            cx.read_entity(&root, |v, cx| v.find_field.read(cx).text().to_owned()),
+            "needle",
+            "alt-backspace must undo in TextField"
         );
     }
 }

@@ -186,10 +186,14 @@ impl RootView {
                 )
             };
         let has_query = !self.find_field.read(cx).text().is_empty();
-        let has_clipboard = cx
-            .read_from_clipboard()
-            .and_then(|i| i.text())
-            .is_some_and(|t| !t.is_empty());
+        // Only the Edit menu shows Paste. A focused text field pastes from
+        // the system clipboard, not from the in-app document copy.
+        let has_clipboard = kind == MenuKind::Edit
+            && if self.focused_field(window, cx).is_some() {
+                self.clipboard().os_has_pasteable()
+            } else {
+                self.clipboard().paste_available()
+            };
 
         match kind {
             MenuKind::File => {
@@ -621,10 +625,6 @@ impl RootView {
         let can_undo = self.active_tab().is_some_and(|t| t.buffer.can_undo());
         let can_redo = self.active_tab().is_some_and(|t| t.buffer.can_redo());
         let select_all = Self::select_all_enabled(self.active_tab());
-        let has_clipboard = cx
-            .read_from_clipboard()
-            .and_then(|i| i.text())
-            .is_some_and(|t| !t.is_empty());
         let mut col = div()
             .id("context-menu")
             .flex()
@@ -881,6 +881,8 @@ impl RootView {
             has_selection,
             |v, w, cx| v.act_copy(&CopyEdit, w, cx),
         ));
+        // Asked here, so the spelling popover (returned above) never does.
+        let has_clipboard = self.clipboard().paste_available();
         col = col.child(menu_row(
             "ctx-paste",
             "Paste".to_owned(),

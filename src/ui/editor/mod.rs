@@ -40,34 +40,73 @@ pub struct ScrollbarGeometry {
     pub track_start: f32,
     pub thumb_len: f32,
     pub travel_px: f32,
-    pub total_px: f32,
+    /// `f64`: millions of lines in pixels exceed what `f32` holds.
+    pub total_px: f64,
     pub viewport_px: f32,
     pub exact_total_rows: Option<usize>,
     pub total_lines: usize,
 }
 
+/// Pixels above and below the vertical thumb that still grab it: it can be
+/// only 24 px tall, and a near miss would page instead.
+const THUMB_GRAB_PADDING: f32 = 6.0;
+
 impl ScrollbarGeometry {
+    fn along(axis: ScrollbarAxis, pos: Point<Pixels>) -> f32 {
+        match axis {
+            ScrollbarAxis::Vertical => f32::from(pos.y),
+            ScrollbarAxis::Horizontal => f32::from(pos.x),
+        }
+    }
+
+    /// The thumb's start and end along its axis.
+    fn thumb_span(&self, axis: ScrollbarAxis) -> (f32, f32) {
+        let bounds = self.thumb_bounds;
+        match axis {
+            ScrollbarAxis::Vertical => (f32::from(bounds.top()), f32::from(bounds.bottom())),
+            ScrollbarAxis::Horizontal => (f32::from(bounds.left()), f32::from(bounds.right())),
+        }
+    }
+
+    /// Whether a press at `pos` takes hold of the thumb. Painting uses this
+    /// too, so the highlighted thumb is the one a click would grab.
+    pub fn grabs(&self, axis: ScrollbarAxis, pos: Point<Pixels>) -> bool {
+        if !self.hit_bounds.contains(&pos) {
+            return false;
+        }
+        let (mut start, mut end) = self.thumb_span(axis);
+        if axis == ScrollbarAxis::Vertical {
+            let track_end = self.track_start + self.travel_px + self.thumb_len;
+            start = (start - THUMB_GRAB_PADDING).max(self.track_start);
+            end = (end + THUMB_GRAB_PADDING).min(track_end);
+        }
+        (start..=end).contains(&Self::along(axis, pos))
+    }
+
+    pub fn is_before_thumb(&self, axis: ScrollbarAxis, pos: Point<Pixels>) -> bool {
+        Self::along(axis, pos) < self.thumb_span(axis).0
+    }
+
+    /// Whether paging this way has yet to bring the thumb to `pos`.
+    pub fn is_short_of(&self, axis: ScrollbarAxis, pos: Point<Pixels>, forward: bool) -> bool {
+        let (start, end) = self.thumb_span(axis);
+        if forward {
+            Self::along(axis, pos) > end
+        } else {
+            Self::along(axis, pos) < start
+        }
+    }
+
     /// Returns `Some((hit_thumb, grab_offset_px))` if `pos` lands inside
-    /// `hit_bounds`. When `hit_thumb` is `false` (track click), `grab_offset_px`
-    /// is centered at half the thumb length so holding continues as a drag.
+    /// `hit_bounds`. The offset is from the thumb's start, negative in the
+    /// padding before it, so grabbing never moves the thumb. When `hit_thumb`
+    /// is `false` (track click) it is half the thumb length.
     pub fn hit_test(&self, axis: ScrollbarAxis, pos: Point<Pixels>) -> Option<(bool, f32)> {
         if !self.hit_bounds.contains(&pos) {
             return None;
         }
-        let (coord, thumb_start, thumb_end) = match axis {
-            ScrollbarAxis::Vertical => (
-                f32::from(pos.y),
-                f32::from(self.thumb_bounds.top()),
-                f32::from(self.thumb_bounds.bottom()),
-            ),
-            ScrollbarAxis::Horizontal => (
-                f32::from(pos.x),
-                f32::from(self.thumb_bounds.left()),
-                f32::from(self.thumb_bounds.right()),
-            ),
-        };
-        if coord >= thumb_start && coord <= thumb_end {
-            Some((true, coord - thumb_start))
+        if self.grabs(axis, pos) {
+            Some((true, Self::along(axis, pos) - self.thumb_span(axis).0))
         } else {
             Some((false, self.thumb_len * 0.5))
         }
@@ -82,12 +121,20 @@ impl ScrollbarGeometry {
         if self.travel_px <= 0.0 {
             return 0.0;
         }
-        let coord = match axis {
-            ScrollbarAxis::Vertical => f32::from(pos.y),
-            ScrollbarAxis::Horizontal => f32::from(pos.x),
-        };
-        let desired_start = coord - grab_offset_px;
-        ((desired_start - self.track_start) / self.travel_px).clamp(0.0, 1.0)
+        let coord = Self::along(axis, pos);
+        // Clamp drag endpoints inside `[track_start, track_end]` so a drag
+        // started in the thumb's outer grab padding still reaches exact 0.0
+        // at `track_start` and exact 1.0 at `track_end` smoothly, without
+        // requiring the pointer to overshoot past the track edge. For grabs
+        // on the painted thumb (`0 <= grab_offset_px <= thumb_len`), this
+        // reduces identically to `(coord - grab_offset_px - track_start) / travel_px`.
+        let lo = self.track_start + grab_offset_px.max(0.0);
+        let hi = self.track_start + self.travel_px + grab_offset_px.min(self.thumb_len);
+        let span = hi - lo;
+        if span <= 0.0 {
+            return if coord <= lo { 0.0 } else { 1.0 };
+        }
+        ((coord - lo) / span).clamp(0.0, 1.0)
     }
 }
 
@@ -504,6 +551,17 @@ impl Element for EditorElement {
             exact_visual_pos = Some((start_line, total_lines));
         }
 
+        // A large wrapped document places its thumb in logical lines, so
+        // it needs to know how many of them fill the last screenful.
+        let tail = if exact_visual_pos.is_none() {
+            let view_rows = f64::from(f32::from(text_bounds.size.height) / line_height_f);
+            tail_lines(total_lines, view_rows, |l| {
+                cache.line_row_count(&tab.buffer, l, &wrap_key, &font, window)
+            })
+        } else {
+            0.0
+        };
+
         let caret_logical_line = tab.buffer.line_of_char_pub(tab.buffer.cursor());
         let mut current_line_quads = Vec::new();
         let mut gutter_lines = Vec::new();
@@ -573,10 +631,11 @@ impl Element for EditorElement {
             view.find_open,
         );
 
-        let v_active = drag_axis == Some(ScrollbarAxis::Vertical)
-            || hover_axis == Some(ScrollbarAxis::Vertical);
-        let h_active = drag_axis == Some(ScrollbarAxis::Horizontal)
-            || hover_axis == Some(ScrollbarAxis::Horizontal);
+        // `hover_axis` says the pointer is over a bar's strip; whether it is
+        // where a press would grab the thumb is read off this frame's thumb.
+        let pointer_over = |axis| (hover_axis == Some(axis)).then(|| window.mouse_position());
+        let v_pointer = pointer_over(ScrollbarAxis::Vertical);
+        let h_pointer = pointer_over(ScrollbarAxis::Horizontal);
         let (v_scrollbar, scrollbar_quad) = build_vertical_scrollbar(
             bounds,
             text_bounds.size.height,
@@ -586,7 +645,12 @@ impl Element for EditorElement {
             effective_y_px,
             total_lines,
             exact_visual_pos,
-            v_active,
+            LineSpan {
+                segments: first_line_segments,
+                tail,
+            },
+            v_pointer,
+            drag_axis == Some(ScrollbarAxis::Vertical),
             &palette,
         )
         .unzip();
@@ -598,7 +662,8 @@ impl Element for EditorElement {
             wrap,
             scroll_x,
             v_scrollbar.is_some(),
-            h_active,
+            h_pointer,
+            drag_axis == Some(ScrollbarAxis::Horizontal),
             &palette,
         )
         .unzip();
@@ -916,6 +981,35 @@ fn build_selection_and_caret(
     (selection_quads, find_quads, caret)
 }
 
+/// How many logical lines, counting part lines as fractions, fill the last
+/// `view_rows` rows of a document. Only those lines are measured.
+pub(crate) fn tail_lines(
+    total_lines: usize,
+    view_rows: f64,
+    mut line_rows: impl FnMut(usize) -> usize,
+) -> f64 {
+    let mut need = view_rows;
+    let mut lines = 0.0;
+    let mut line = total_lines;
+    while line > 0 && need > 0.0 {
+        line -= 1;
+        let rows = line_rows(line).max(1) as f64;
+        let taken = need.min(rows);
+        lines += taken / rows;
+        need -= taken;
+    }
+    lines
+}
+
+/// What the thumb needs when the document is measured in logical lines.
+#[derive(Clone, Copy)]
+struct LineSpan {
+    /// Wrapped rows of the top line.
+    segments: usize,
+    /// See [`tail_lines`].
+    tail: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_vertical_scrollbar(
     viewport_bounds: Bounds<Pixels>,
@@ -926,61 +1020,67 @@ fn build_vertical_scrollbar(
     effective_y_px: f32,
     total_lines: usize,
     exact_visual_pos: Option<(usize, usize)>,
-    active: bool,
+    span: LineSpan,
+    pointer: Option<Point<Pixels>>,
+    dragging: bool,
     palette: &Palette,
 ) -> Option<(ScrollbarGeometry, PaintQuad)> {
     let view_h = f32::from(text_viewport_h);
     if view_h <= 0.0 {
         return None;
     }
-    let (total_h, scroll_px) = match exact_visual_pos {
-        Some((cur_v, total_v)) => (
-            total_v as f32 * line_height_f,
-            cur_v as f32 * line_height_f + effective_y_px,
-        ),
+    let lh = f64::from(line_height_f);
+    let view = f64::from(view_h);
+    // `max_pos` is the position of the last screenful, in the same units.
+    let (total_h, scroll_px, max_pos) = match exact_visual_pos {
+        Some((cur_v, total_v)) => {
+            let total_h = total_v as f64 * lh;
+            let scroll_px = cur_v as f64 * lh + f64::from(effective_y_px);
+            (total_h, scroll_px, (total_h - view).max(0.0))
+        }
         None => {
-            // Fractional estimate for large wrapped docs: a pure
-            // function of scroll state (logical lines as rows), so
-            // the thumb position is stable across drag release.
-            let frac_line =
-                start_line as f32 + effective_skip as f32 + effective_y_px / line_height_f;
+            // Large wrapped documents: logical lines stand for rows, and
+            // the place inside the top line is its share of that line, so
+            // a long paragraph cannot push the thumb past the ones after
+            // it. A pure function of scroll state, stable across a drag.
+            let within = (effective_skip as f64 + f64::from(effective_y_px) / lh)
+                / span.segments.max(1) as f64;
+            let total_h = total_lines as f64 * lh;
             (
-                total_lines as f32 * line_height_f,
-                frac_line * line_height_f,
+                total_h,
+                (start_line as f64 + within) * lh,
+                (total_h - span.tail * lh).max(0.0),
             )
         }
     };
-    if total_h <= view_h && start_line == 0 && effective_skip == 0 && effective_y_px <= 0.0 {
+    if total_h <= view && start_line == 0 && effective_skip == 0 && effective_y_px <= 0.0 {
         return None;
     }
     let track_margin = px(4.0);
     let track_top = viewport_bounds.top() + track_margin;
     let track_h = (viewport_bounds.size.height - track_margin * 2.0).max(px(1.0));
-    let frac_visible = (view_h / total_h.max(view_h)).clamp(0.03, 1.0);
-    let max_pos = (total_h - view_h).max(0.0);
+    let frac_visible = ((total_h - max_pos) / total_h.max(view)).clamp(0.03, 1.0) as f32;
     let scroll_ratio = if max_pos <= 0.0 {
         0.0
     } else {
-        (scroll_px / max_pos).clamp(0.0, 1.0)
+        (scroll_px / max_pos).clamp(0.0, 1.0) as f32
     };
     let thumb_h = (track_h * frac_visible).max(px(24.0)).min(track_h);
     let max_y = (track_h - thumb_h).max(px(0.0));
     let y_off = px((f32::from(max_y) * scroll_ratio).clamp(0.0, f32::from(max_y)));
-    let (bar_w, bar_x_off, opacity) = if active {
-        (px(6.0), px(9.0), 0.85)
-    } else {
-        (px(4.0), px(8.0), 0.5)
+    // Resting width first; a grabbed or grabbable thumb is widened below.
+    let thumb_at = |width: f32, inset: f32| {
+        Bounds::new(
+            point(viewport_bounds.right() - px(inset), track_top + y_off),
+            gpui::size(px(width), thumb_h),
+        )
     };
-    let thumb_bounds = Bounds::new(
-        point(viewport_bounds.right() - bar_x_off, track_top + y_off),
-        gpui::size(bar_w, thumb_h),
-    );
     let hit_bounds = Bounds::new(
         point(viewport_bounds.right() - px(16.0), viewport_bounds.top()),
         gpui::size(px(16.0), viewport_bounds.size.height),
     );
-    let geo = ScrollbarGeometry {
-        thumb_bounds,
+    let mut geo = ScrollbarGeometry {
+        thumb_bounds: thumb_at(4.0, 8.0),
         hit_bounds,
         track_start: f32::from(track_top),
         thumb_len: f32::from(thumb_h),
@@ -990,7 +1090,17 @@ fn build_vertical_scrollbar(
         exact_total_rows: exact_visual_pos.map(|(_, total_v)| total_v),
         total_lines,
     };
-    Some((geo, fill(thumb_bounds, palette.text_dim.opacity(opacity))))
+    let active = dragging || pointer.is_some_and(|p| geo.grabs(ScrollbarAxis::Vertical, p));
+    let opacity = if active {
+        geo.thumb_bounds = thumb_at(6.0, 9.0);
+        0.85
+    } else {
+        0.5
+    };
+    Some((
+        geo,
+        fill(geo.thumb_bounds, palette.text_dim.opacity(opacity)),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1002,7 +1112,8 @@ fn build_horizontal_scrollbar(
     wrap: bool,
     scroll_x: Pixels,
     has_v_bar: bool,
-    active: bool,
+    pointer: Option<Point<Pixels>>,
+    dragging: bool,
     palette: &Palette,
 ) -> Option<(ScrollbarGeometry, PaintQuad)> {
     if wrap || text_viewport_w <= px(0.0) {
@@ -1042,31 +1153,38 @@ fn build_horizontal_scrollbar(
     };
     let max_x = (px(track_w) - thumb_w).max(px(0.0));
     let x_off = px((f32::from(max_x) * ratio).clamp(0.0, f32::from(max_x)));
-    let (bar_h, bar_y_off, opacity) = if active {
-        (px(6.0), px(9.0), 0.85)
-    } else {
-        (px(4.0), px(8.0), 0.5)
+    let thumb_at = |height: f32, inset: f32| {
+        Bounds::new(
+            point(track_left + x_off, viewport_bounds.bottom() - px(inset)),
+            gpui::size(thumb_w, px(height)),
+        )
     };
-    let thumb_bounds = Bounds::new(
-        point(track_left + x_off, viewport_bounds.bottom() - bar_y_off),
-        gpui::size(thumb_w, bar_h),
-    );
     let hit_bounds = Bounds::new(
         point(track_left, viewport_bounds.bottom() - px(16.0)),
         gpui::size(px(track_w), px(16.0)),
     );
-    let geo = ScrollbarGeometry {
-        thumb_bounds,
+    let mut geo = ScrollbarGeometry {
+        thumb_bounds: thumb_at(4.0, 8.0),
         hit_bounds,
         track_start: f32::from(track_left),
         thumb_len: f32::from(thumb_w),
         travel_px: f32::from(max_x),
-        total_px: total_w,
+        total_px: f64::from(total_w),
         viewport_px: view_w,
         exact_total_rows: None,
         total_lines: 0,
     };
-    Some((geo, fill(thumb_bounds, palette.text_dim.opacity(opacity))))
+    let active = dragging || pointer.is_some_and(|p| geo.grabs(ScrollbarAxis::Horizontal, p));
+    let opacity = if active {
+        geo.thumb_bounds = thumb_at(6.0, 9.0);
+        0.85
+    } else {
+        0.5
+    };
+    Some((
+        geo,
+        fill(geo.thumb_bounds, palette.text_dim.opacity(opacity)),
+    ))
 }
 
 /// Re-exported helpers for the root view's movement code.
@@ -1081,4 +1199,127 @@ pub fn layout_visual_rows(layout: &EditorLayout) -> Vec<crate::buffer::VisualRow
             width_px: f32::from(r.shaped.width()),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINE_PX: f32 = 23.2;
+    const VIEW_PX: f32 = 800.0;
+    const VIEW_ROWS: f64 = VIEW_PX as f64 / LINE_PX as f64;
+
+    /// The thumb's place along its travel, 0 to 1.
+    fn thumb(total_lines: usize, line: usize, skip: usize, rows: usize) -> f32 {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(900.0), px(VIEW_PX)));
+        let palette = Palette::for_kind(crate::theme::ThemeKind::Dark);
+        let span = LineSpan {
+            segments: rows,
+            tail: tail_lines(total_lines, VIEW_ROWS, |_| rows),
+        };
+        let (bar, _) = build_vertical_scrollbar(
+            bounds,
+            px(VIEW_PX),
+            LINE_PX,
+            line,
+            skip,
+            0.0,
+            total_lines,
+            None,
+            span,
+            None,
+            false,
+            &palette,
+        )
+        .expect("a long document has a scrollbar");
+        (f32::from(bar.thumb_bounds.top()) - bar.track_start) / bar.travel_px
+    }
+
+    #[test]
+    fn the_thumb_is_placed_by_line_on_huge_documents() {
+        for total in [12_500_000, 100_000_000] {
+            assert_eq!(thumb(total, 0, 0, 1), 0.0);
+            assert!((thumb(total, total / 2, 0, 1) - 0.5).abs() < 1e-4);
+            let last_screen = total - VIEW_ROWS.floor() as usize;
+            assert!((thumb(total, last_screen, 0, 1) - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn a_long_paragraph_does_not_pin_the_thumb_to_the_end() {
+        // 201 paragraphs of 80 rows: less than one of them fills a screen.
+        let near_end = thumb(201, 160, 79, 80);
+        assert!(near_end < 0.81, "{near_end}");
+        assert!(near_end > 0.79, "{near_end}");
+        assert!((thumb(201, 200, 46, 80) - 1.0).abs() < 0.01);
+        // Halfway down a paragraph is halfway to the next one.
+        let halfway = thumb(201, 100, 40, 80);
+        let between = (thumb(201, 100, 0, 80) + thumb(201, 101, 0, 80)) / 2.0;
+        assert!((halfway - between).abs() < 0.001);
+    }
+
+    #[test]
+    fn padded_thumb_grab_reaches_track_ends_without_overshoot() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(900.0), px(VIEW_PX)));
+        let palette = Palette::for_kind(crate::theme::ThemeKind::Dark);
+        let span = LineSpan {
+            segments: 1,
+            tail: VIEW_ROWS,
+        };
+        let (bar, _) = build_vertical_scrollbar(
+            bounds,
+            px(VIEW_PX),
+            LINE_PX,
+            500_000,
+            0,
+            0.0,
+            1_000_000,
+            None,
+            span,
+            None,
+            false,
+            &palette,
+        )
+        .expect("scrollbar");
+        let x = bar.hit_bounds.right() - px(4.0);
+        let thumb_top = f32::from(bar.thumb_bounds.top());
+        let thumb_bottom = f32::from(bar.thumb_bounds.bottom());
+        let track_end = bar.track_start + bar.travel_px + bar.thumb_len;
+
+        // Upper grab padding: dragging to exact `track_start` reaches 0.0.
+        let (hit, upper_grab) = bar
+            .hit_test(ScrollbarAxis::Vertical, point(x, px(thumb_top - 5.0)))
+            .expect("upper padding hit");
+        assert!(hit && upper_grab < 0.0);
+        assert_eq!(
+            bar.ratio_for_drag(
+                ScrollbarAxis::Vertical,
+                point(x, px(bar.track_start)),
+                upper_grab
+            ),
+            0.0
+        );
+        assert_eq!(
+            bar.ratio_for_drag(ScrollbarAxis::Vertical, point(x, px(track_end)), upper_grab),
+            1.0
+        );
+
+        // Lower grab padding: dragging to exact `track_end` reaches 1.0.
+        let (hit, lower_grab) = bar
+            .hit_test(ScrollbarAxis::Vertical, point(x, px(thumb_bottom + 5.0)))
+            .expect("lower padding hit");
+        assert!(hit && lower_grab > bar.thumb_len);
+        assert_eq!(
+            bar.ratio_for_drag(ScrollbarAxis::Vertical, point(x, px(track_end)), lower_grab),
+            1.0
+        );
+        assert_eq!(
+            bar.ratio_for_drag(
+                ScrollbarAxis::Vertical,
+                point(x, px(bar.track_start)),
+                lower_grab
+            ),
+            0.0
+        );
+    }
 }

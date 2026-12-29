@@ -48,12 +48,22 @@ boundaries, and Windows integration details.
 - **Large-file fast paths avoid redundant copies and OOM aborts.**
   UTF-8 files `>= 16 MiB` decode in parallel 1 MiB chunks (`src/codec.rs`).
   Deletes and undo snapshots lean on `ropey` structural sharing rather
-  than flat `String` copies. Copying keeps a zero-copy `Rope` in
-  `internal_clipboard` keyed by Win32 `GetClipboardSequenceNumber` so
-  in-app pastes bypass OS clipboard round-trips; selections `>= 64 MiB`
-  check for ~3× free memory before marshaling `CF_UNICODETEXT` and fall
-  back to in-app-only paste with a banner instead of risking an OOM
-  abort.
+  than flat `String` copies. The scrollbar of a large wrapped document
+  is placed in logical lines, over the total less the lines that fill the
+  last screen, in `f64`.
+- **The document clipboard is our own (`src/clipboard/`).** Copy counts
+  the exact UTF-16 length, checks memory against it, and streams the rope
+  into one `CF_UNICODETEXT` block; paste counts the exact UTF-8 length
+  for the same check, then decodes the block into a rope. From 4 MiB both
+  run off the UI thread and report progress in the status bar (a corner
+  note when the bar is off). A shared zero-copy `Rope`,
+  keyed by the clipboard sequence number read *after* closing (Windows
+  bumps it again on close), lets every window paste without a read. Cut
+  removes text only once a small write succeeded, or once a large one is
+  held in that shared copy. A background write is abandoned if the
+  clipboard changed meanwhile, and the app finishes it before quitting.
+  `win32.rs` holds the only clipboard `unsafe`; tests use an in-memory
+  clipboard. Text fields and Copy File Path still use GPUI's clipboard.
 - **Cross-window tab transfer moves live state in-process.**
   Detaching a tab into a new window or dropping it onto another Scintilla
   window transfers the live `Tab` zero-copy inside the single GPUI

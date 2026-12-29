@@ -21,7 +21,10 @@ fn needed_bytes(file_len: u64) -> u64 {
 }
 
 fn check(file_len: u64, available: u64) -> io::Result<()> {
-    let needed = needed_bytes(file_len);
+    check_needed(needed_bytes(file_len), available)
+}
+
+fn check_needed(needed: u64, available: u64) -> io::Result<()> {
     if needed <= available {
         return Ok(());
     }
@@ -42,6 +45,17 @@ pub fn ensure_fits(file_len: u64) -> io::Result<()> {
         return Ok(());
     }
     available_bytes().map_or(Ok(()), |available| check(file_len, available))
+}
+
+/// Refuse one allocation of exactly `bytes` that would not leave the
+/// reserve free. Unlike [`ensure_fits`], no rope overhead is added.
+pub fn ensure_alloc_fits(bytes: u64) -> io::Result<()> {
+    if bytes < CHECK_FROM_BYTES {
+        return Ok(());
+    }
+    available_bytes().map_or(Ok(()), |available| {
+        check_needed(bytes.saturating_add(RESERVE_BYTES), available)
+    })
 }
 
 /// Memory this process can still commit (free RAM plus page file).

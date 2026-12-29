@@ -1,12 +1,14 @@
 //! RootView tests: shared GPUI harness and helpers, with the cases
 //! grouped into focused submodules.
 
+mod clipboard;
 mod context_menu;
 mod find_and_goto;
 mod large_documents;
 mod scroll_and_drag;
 mod settings_and_layout;
 mod tabs_and_io;
+mod track_hold;
 mod window_bounds;
 
 use super::*;

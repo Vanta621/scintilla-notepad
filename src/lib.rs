@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod cancel;
+pub mod clipboard;
 pub mod codec;
 pub mod file_io;
 pub mod ipc;

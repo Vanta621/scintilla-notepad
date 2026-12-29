@@ -149,6 +149,8 @@ pub struct Shared {
     /// Active tab drag initiated in one of our windows, cleared on drop,
     /// cancel, or window deactivation.
     pub active_tab_drag: Option<ActiveTabDrag>,
+    /// System clipboard and the in-app copy, shared by every window.
+    pub clipboard: Arc<crate::clipboard::ClipboardHub>,
 }
 
 impl Shared {
@@ -176,6 +178,7 @@ impl Shared {
             next_tab_id: 1,
             fallback_bounds: None,
             active_tab_drag: None,
+            clipboard: crate::clipboard::ClipboardHub::system(),
         }))
     }
 

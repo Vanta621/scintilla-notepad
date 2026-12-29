@@ -15,8 +15,9 @@ pub(crate) use pointer::{
 pub(crate) use tabs::{compute_tab_reorder_target, tab_drop_beyond_strip};
 
 use gpui::{
-    Anchor, Context, InteractiveElement, MouseButton, ParentElement, PathBuilder, SharedString,
-    Styled, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, size,
+    Anchor, Context, DispatchPhase, InteractiveElement, MouseButton, MouseMoveEvent, ParentElement,
+    PathBuilder, SharedString, Styled, Window, anchored, canvas, deferred, div, fill, point,
+    prelude::*, px, size,
 };
 
 use crate::theme::Palette;
@@ -174,6 +175,26 @@ impl gpui::Render for RootView {
 
         if settings.status_bar && self.stage == Stage::Editor {
             root = root.child(self.render_status_bar(cx));
+        }
+        // With the status bar off, progress floats over the corner instead.
+        if !settings.status_bar
+            && let Some(activity) = self.clipboard_activity()
+        {
+            root = root.child(
+                div()
+                    .absolute()
+                    .right(gpui::px(16.0))
+                    .bottom(gpui::px(36.0))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(palette.menu)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_size(gpui::px(12.0))
+                    .text_color(palette.text_dim)
+                    .child(activity.to_string()),
+            );
         }
 
         if self.stage == Stage::Settings && self.open_menu.is_some() {
@@ -347,6 +368,33 @@ impl gpui::Render for RootView {
         if self.license_open && self.stage == Stage::Settings {
             root = root.child(self.render_license_dialog(window, cx));
         }
+
+        // Window-level Capture mouse-move listener so active drags (editor
+        // scrollbars sitting 8 px from the window edge, drag-selection,
+        // sidebar resize, track-hold, middle autoscroll) keep tracking when
+        // the pointer crosses outside the window bounds while Win32 holds
+        // SetCapture, instead of freezing when `div().on_mouse_move` loses
+        // `hitbox.is_hovered(window)`.
+        let drag_entity = cx.entity();
+        root = root.child(
+            canvas(
+                |_bounds, _window, _cx| (),
+                move |_bounds, (), window, _cx| {
+                    let entity = drag_entity.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        if !entity.read(cx).has_active_pointer_drag() {
+                            return;
+                        }
+                        entity.update(cx, |v, cx| v.on_active_drag_mouse_move(event, window, cx));
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
+        );
 
         root
     }
