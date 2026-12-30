@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "scintilla-notepad"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "scintilla-setup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows 0.62.2",
  "winresource",
