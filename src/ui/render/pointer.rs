@@ -1,10 +1,10 @@
 //! Editor canvas pointer (mouse click, drag-select, wheel/trackpad scroll) handlers.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
-    ScrollEvent, Window,
+    Bounds, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, Size, Window,
 };
 
 use super::super::editor::ScrollbarAxis;
@@ -36,6 +36,54 @@ pub(crate) fn autoscroll_velocity_px_per_sec(
     };
     let vx = if allow_horizontal { axis(dx) } else { 0.0 };
     let vy = axis(dy);
+    (vx, vy)
+}
+
+/// Compute `(vx, vy)` in logical pixels per second for edge auto-scroll
+/// while drag-selecting text.
+///
+/// Vertical overshoot is normalized against each side's available window
+/// runway so dragging to the bottom edge (where only a short status bar sits)
+/// matches the speed of dragging to the top edge (above the tab/title bar).
+/// Holding past an edge past a brief grace period ramps speed up so large
+/// documents scroll smoothly even when pinned against a monitor edge.
+pub(crate) fn drag_autoscroll_velocity(
+    pos: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    line_height: f32,
+    wrap: bool,
+    held_secs: f32,
+) -> (f32, f32) {
+    let lh = line_height.max(1.0);
+    let top_runway = f32::from(bounds.top()).max(8.0);
+    let bottom_runway = (f32::from(viewport.height) - f32::from(bounds.bottom())).max(8.0);
+    let hold_boost = 1.0 + ((held_secs - 0.35).max(0.0) * 1.4).powf(1.5);
+    let vertical_speed = |over: f32| -> f32 {
+        ((lh * 3.0 + over * 10.0 + over * over * 0.15) * hold_boost).min(14_000.0)
+    };
+    let vy = if pos.y > bounds.bottom() {
+        let raw_over = f32::from(pos.y - bounds.bottom());
+        let symmetry = (top_runway / bottom_runway).clamp(1.0, 6.0);
+        vertical_speed(raw_over * symmetry)
+    } else if pos.y < bounds.top() {
+        let raw_over = f32::from(bounds.top() - pos.y);
+        let symmetry = (bottom_runway / top_runway).clamp(1.0, 6.0);
+        -vertical_speed(raw_over * symmetry)
+    } else {
+        0.0
+    };
+    let vx = if wrap {
+        0.0
+    } else if pos.x > bounds.right() {
+        let over = f32::from(pos.x - bounds.right());
+        ((120.0 + over * 8.0 + over * over * 0.15) * hold_boost).min(8000.0)
+    } else if pos.x < bounds.left() {
+        let over = f32::from(bounds.left() - pos.x);
+        -((120.0 + over * 8.0 + over * over * 0.15) * hold_boost).min(8000.0)
+    } else {
+        0.0
+    };
     (vx, vy)
 }
 
@@ -122,8 +170,7 @@ impl RootView {
                 .as_ref()
                 .and_then(|l| l.hit_scrollbar(event.position))
         {
-            self.is_selecting = false;
-            self.drag_word = None;
+            self.stop_drag_selection();
             self.scrollbar_hover = Some(axis);
             if on_thumb {
                 self.scrollbar_drag = Some(ScrollbarDrag {
@@ -149,6 +196,8 @@ impl RootView {
             MouseButton::Left => {
                 self.is_selecting = true;
                 self.drag_word = None;
+                self.drag_autoscroll_last_step = None;
+                self.drag_autoscroll_edge_since = None;
                 let Some(tab) = self.active_tab_mut() else {
                     return;
                 };
@@ -379,18 +428,40 @@ impl RootView {
         }
         if self.is_selecting {
             if event.pressed_button != Some(MouseButton::Left) {
-                self.is_selecting = false;
-                self.drag_word = None;
+                self.stop_drag_selection();
                 return;
             }
-            let Some(pos) = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.char_at_point(event.position))
-            else {
-                return;
-            };
-            self.extend_drag_selection(pos, cx);
+            let viewport = window.viewport_size();
+            let edge_state = self.layout.as_ref().and_then(|l| {
+                let tab = self.active_tab()?;
+                if l.tab_id != tab.id {
+                    return None;
+                }
+                let pos = l.char_at_point(event.position);
+                let vel = drag_autoscroll_velocity(
+                    event.position,
+                    l.bounds,
+                    viewport,
+                    f32::from(l.line_height),
+                    l.wrap,
+                    0.0,
+                );
+                Some((pos, vel))
+            });
+            if let Some((pos, (vx, vy))) = edge_state {
+                if let Some(c) = pos {
+                    self.extend_drag_selection(c, cx);
+                }
+                if vx != 0.0 || vy != 0.0 {
+                    if self.drag_autoscroll_edge_since.is_none() {
+                        self.drag_autoscroll_edge_since = Some(Instant::now());
+                    }
+                    self.drive_drag_select_autoscroll(window, cx);
+                } else {
+                    self.drag_autoscroll_last_step = None;
+                    self.drag_autoscroll_edge_since = None;
+                }
+            }
         }
     }
 
@@ -432,88 +503,211 @@ impl RootView {
         }
     }
 
-    fn extend_drag_selection(&mut self, pos: usize, cx: &mut Context<Self>) {
-        let drag_word = self.drag_word;
-        if let Some(tab) = self.active_tab_mut() {
-            if let Some((ws, we)) = drag_word {
-                let word_start = |p: usize| tab.buffer.word_range_at(p).map_or(p, |r| r.0);
-                let word_end = |p: usize| tab.buffer.word_range_at(p).map_or(p, |r| r.1);
-                let range = if pos <= ws {
-                    (word_start(pos), we)
-                } else if pos >= we {
-                    (ws, word_end(pos))
-                } else {
-                    (ws, we)
-                };
-                tab.buffer.set_selection(range.0, range.1);
-            } else {
-                tab.buffer.extend_selection_to(pos);
-            }
-        }
-        cx.notify();
+    pub(crate) fn stop_drag_selection(&mut self) {
+        self.is_selecting = false;
+        self.drag_word = None;
+        self.drag_autoscroll_animating = false;
+        self.drag_autoscroll_last_step = None;
+        self.drag_autoscroll_edge_since = None;
     }
 
-    /// Edge auto-scroll while drag-selecting: when the pointer sits
-    /// beyond the editor bounds, scroll by an amount proportional to
-    /// the overshoot (capped per tick); inside the bounds, extend
-    /// the selection on the freshest layout. Driven by the 50ms tick
-    /// so holding still past the edge keeps scrolling, like Notepad.
-    pub(crate) fn drag_select_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        enum DragTick {
-            Dy(f32),
-            Dx(f32),
-            Extend(usize),
-            None,
-        }
-        let action = {
-            let (Some(pos), Some(layout)) = (self.pointer_pos, self.layout.as_ref()) else {
-                return;
-            };
-            let bounds = layout.bounds;
-            let lh = f32::from(layout.line_height).max(1.0);
-            if pos.y > bounds.bottom() {
-                DragTick::Dy((f32::from(pos.y - bounds.bottom()) * 3.0).clamp(lh * 3.0, lh * 12.0))
-            } else if pos.y < bounds.top() {
-                DragTick::Dy(-(f32::from(bounds.top() - pos.y) * 3.0).clamp(lh * 3.0, lh * 12.0))
-            } else if !layout.wrap && pos.x > bounds.right() {
-                DragTick::Dx((f32::from(pos.x - bounds.right()) * 4.5).clamp(72.0, 640.0))
-            } else if !layout.wrap && pos.x < bounds.left() {
-                DragTick::Dx(-(f32::from(bounds.left() - pos.x) * 4.5).clamp(72.0, 640.0))
-            } else {
-                match layout.char_at_point(pos) {
-                    Some(c) => DragTick::Extend(c),
-                    None => DragTick::None,
-                }
-            }
+    fn extend_drag_selection_at(&mut self, pos: usize) -> bool {
+        let drag_word = self.drag_word;
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
         };
-        match action {
-            DragTick::Dy(dy) => {
-                self.scroll_by_pixels(dy, Some(window));
-                self.mark_session_dirty();
+        let before = (tab.buffer.selection(), tab.buffer.cursor());
+        if let Some((ws, we)) = drag_word {
+            let word_start = |p: usize| tab.buffer.word_range_at(p).map_or(p, |r| r.0);
+            let word_end = |p: usize| tab.buffer.word_range_at(p).map_or(p, |r| r.1);
+            let range = if pos <= ws {
+                (word_start(pos), we)
+            } else if pos >= we {
+                (ws, word_end(pos))
+            } else {
+                (ws, we)
+            };
+            tab.buffer.set_selection(range.0, range.1);
+        } else {
+            tab.buffer.extend_selection_to(pos);
+        }
+        (tab.buffer.selection(), tab.buffer.cursor()) != before
+    }
+
+    fn extend_drag_selection(&mut self, pos: usize, cx: &mut Context<Self>) {
+        if self.extend_drag_selection_at(pos) {
+            cx.notify();
+        }
+    }
+
+    fn drive_drag_select_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_autoscroll_animating || !self.is_selecting {
+            return;
+        }
+        self.drag_autoscroll_animating = true;
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |v, cx| {
+                v.step_drag_select_autoscroll(window, cx);
+            });
+        });
+    }
+
+    fn step_drag_select_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_autoscroll_animating = false;
+        if self.run_drag_select_autoscroll_step(1.0 / 60.0, window, cx) {
+            self.drive_drag_select_autoscroll(window, cx);
+        }
+    }
+
+    /// Edge auto-scroll while drag-selecting: extends the selection against the
+    /// freshly painted layout AND smoothly scrolls along whichever axes the
+    /// pointer sits outside, snapping to document start/end when scroll hits
+    /// its boundary. Driven per frame via `on_next_frame`; the 50 ms tick calls
+    /// this only as a safety net when no frame step ran recently.
+    pub(crate) fn drag_select_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_autoscroll_animating
+            && self
+                .drag_autoscroll_last_step
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(40))
+        {
+            return;
+        }
+        if self.run_drag_select_autoscroll_step(0.05, window, cx) {
+            self.drive_drag_select_autoscroll(window, cx);
+        }
+    }
+
+    fn run_drag_select_autoscroll_step(
+        &mut self,
+        dt_fallback: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_selecting || self.stage != Stage::Editor {
+            self.stop_drag_selection();
+            return false;
+        }
+        let Some((pos, bounds, lh, wrap, char_pos, max_x)) = (|| {
+            let pos = self.pointer_pos?;
+            let layout = self.layout.as_ref()?;
+            let tab = self.active_tab()?;
+            if layout.tab_id != tab.id {
+                return None;
+            }
+            let max_row_w = layout
+                .rows
+                .iter()
+                .map(|r| f32::from(r.shaped.width()))
+                .fold(0.0f32, f32::max);
+            let max_x = (max_row_w + 16.0 - f32::from(layout.bounds.size.width)).max(0.0);
+            Some((
+                pos,
+                layout.bounds,
+                f32::from(layout.line_height).max(1.0),
+                layout.wrap,
+                layout.char_at_point(pos),
+                max_x,
+            ))
+        })() else {
+            self.drag_autoscroll_last_step = None;
+            return false;
+        };
+
+        let Some((sel_before, cursor_before, doc_len, scroll_before)) =
+            self.active_tab().map(|t| {
+                (
+                    t.buffer.selection(),
+                    t.buffer.cursor(),
+                    t.buffer.len_chars(),
+                    (t.scroll_line, t.scroll_row_skip, t.scroll_y_px, t.scroll_x),
+                )
+            })
+        else {
+            self.drag_autoscroll_last_step = None;
+            return false;
+        };
+
+        // 1. Always sync the selection to the freshly painted edge rows first.
+        if let Some(c) = char_pos {
+            self.extend_drag_selection_at(c);
+        }
+
+        let now = Instant::now();
+        let held_secs = self
+            .drag_autoscroll_edge_since
+            .map(|since| now.duration_since(since).as_secs_f32())
+            .unwrap_or(0.0);
+        let (vx, vy) =
+            drag_autoscroll_velocity(pos, bounds, window.viewport_size(), lh, wrap, held_secs);
+        if vx == 0.0 && vy == 0.0 {
+            self.drag_autoscroll_last_step = None;
+            self.drag_autoscroll_edge_since = None;
+            let sel_changed = self.active_tab().is_some_and(|t| {
+                (t.buffer.selection(), t.buffer.cursor()) != (sel_before, cursor_before)
+            });
+            if sel_changed {
                 cx.notify();
             }
-            DragTick::Dx(dx) => {
-                let max_x = self
-                    .layout
-                    .as_ref()
-                    .map(|layout| {
-                        let max_row_w = layout
-                            .rows
-                            .iter()
-                            .map(|r| f32::from(r.shaped.width()))
-                            .fold(0.0f32, f32::max);
-                        (max_row_w + 16.0 - f32::from(layout.bounds.size.width)).max(0.0)
-                    })
-                    .unwrap_or(0.0);
-                if let Some(tab) = self.active_tab_mut() {
-                    let max_x = max_x.max(tab.scroll_x);
-                    tab.scroll_x = (tab.scroll_x + dx).clamp(0.0, max_x);
-                }
-                self.mark_session_dirty();
-                cx.notify();
-            }
-            DragTick::Extend(pos) => self.extend_drag_selection(pos, cx),
-            DragTick::None => {}
+            return false;
+        }
+        if self.drag_autoscroll_edge_since.is_none() {
+            self.drag_autoscroll_edge_since = Some(now);
+        }
+
+        // 2. Apply vertical and horizontal edge scroll independently.
+        let dt = self
+            .drag_autoscroll_last_step
+            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.05))
+            .unwrap_or(dt_fallback);
+        self.drag_autoscroll_last_step = Some(now);
+
+        if vy != 0.0 {
+            self.scroll_by_pixels(vy * dt, Some(window));
+        }
+        if vx != 0.0
+            && !wrap
+            && let Some(tab) = self.active_tab_mut()
+        {
+            let bound = max_x.max(tab.scroll_x);
+            tab.scroll_x = (tab.scroll_x + vx * dt).clamp(0.0, bound);
+        }
+
+        let (scrolled_v, scrolled_h) = self
+            .active_tab()
+            .map(|t| {
+                let sv = t.scroll_line != scroll_before.0
+                    || t.scroll_row_skip != scroll_before.1
+                    || (t.scroll_y_px - scroll_before.2).abs() > 0.01;
+                let sh = (t.scroll_x - scroll_before.3).abs() > 0.01;
+                (sv, sh)
+            })
+            .unwrap_or((false, false));
+
+        // 3. When vertical scroll is already clamped at BOF/EOF while dragging
+        //    past the edge, pull the selection cleanly to the document limit.
+        if vy > 0.0 && !scrolled_v {
+            self.extend_drag_selection_at(doc_len);
+        } else if vy < 0.0 && !scrolled_v {
+            self.extend_drag_selection_at(0);
+        }
+
+        let sel_changed = self.active_tab().is_some_and(|t| {
+            (t.buffer.selection(), t.buffer.cursor()) != (sel_before, cursor_before)
+        });
+
+        if scrolled_v || scrolled_h {
+            self.mark_session_dirty();
+            cx.notify();
+            true
+        } else if sel_changed {
+            self.mark_session_dirty();
+            cx.notify();
+            self.drag_autoscroll_last_step = None;
+            false
+        } else {
+            self.drag_autoscroll_last_step = None;
+            false
         }
     }
 
@@ -544,8 +738,7 @@ impl RootView {
         self.context_menu = None;
         self.tab_menu = None;
         self.settings_popover = None;
-        self.is_selecting = false;
-        self.drag_word = None;
+        self.stop_drag_selection();
         self.scrollbar_drag = None;
         self.track_hold = None;
         self.settings_scrollbar_drag = None;
@@ -683,9 +876,24 @@ impl RootView {
         if let Some(drag) = pending_drag {
             self.finish_tab_drag(drag.tab_id, event.position, window, cx);
         }
+        if self.is_selecting
+            && self.stage == Stage::Editor
+            && (self.drag_autoscroll_animating || self.drag_autoscroll_last_step.is_some())
+        {
+            let pos = self.pointer_pos.unwrap_or(event.position);
+            let target = self.layout.as_ref().and_then(|l| {
+                let tab = self.active_tab()?;
+                (l.tab_id == tab.id).then(|| l.char_at_point(pos)).flatten()
+            });
+            if let Some(c) = target
+                && self.extend_drag_selection_at(c)
+            {
+                self.mark_session_dirty();
+                cx.notify();
+            }
+        }
         self.pointer_pos = None;
-        self.is_selecting = false;
-        self.drag_word = None;
+        self.stop_drag_selection();
         if self
             .overlay_out_close
             .is_some_and(|(_, btn, _)| btn == MouseButton::Left)

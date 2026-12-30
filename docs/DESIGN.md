@@ -204,7 +204,7 @@ window:
   transport; `src/cancel.rs` — cancellation flags for background jobs.
 - `src/printing/` — pure print layout plus the isolated Win32
   dialog/GDI worker (`win32.rs` isolates printing's `unsafe` code).
-- `src/theme.rs` — Scintilla, Lagoon, and System palettes across Light,
+- `src/theme.rs` — Scintilla, Lagoon, Rose, and System palettes across Light,
   Dark, OLED, and System modes, including live Win32 registry accent
   reads for the Windows 11 Notepad System palette.
 - `src/ui/` — window, session-tick, tab transfer, and file orchestration

@@ -19,6 +19,7 @@ pub(crate) enum DecoKind {
     SpellStyle,
     Marked,
     Selection,
+    FindCurrent,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +83,7 @@ pub(super) struct PaintKey {
     wrap: WrapKey,
     selection: (usize, usize),
     marked: Option<(usize, usize)>,
+    find_current: Option<(usize, usize)>,
     spell_rev: u64,
     palette: Palette,
 }
@@ -92,6 +94,7 @@ impl PaintKey {
         wrap: WrapKey,
         selection: (usize, usize),
         marked: Option<(usize, usize)>,
+        find_current: Option<(usize, usize)>,
         spell_rev: u64,
         palette: Palette,
     ) -> Self {
@@ -99,6 +102,7 @@ impl PaintKey {
             wrap,
             selection,
             marked,
+            find_current,
             spell_rev,
             palette,
         }
@@ -509,10 +513,15 @@ pub(super) fn build_runs(
         } else {
             None
         };
+        let run_color = if has(DecoKind::FindCurrent) {
+            palette.text_on_accent()
+        } else {
+            color
+        };
         runs.push(TextRun {
             len: be - bs,
             font: font.clone(),
-            color: color.into(),
+            color: run_color.into(),
             background_color: background,
             underline,
             strikethrough: None,
@@ -698,5 +707,35 @@ mod tests {
             assert!(boundaries.contains(&at), "run ends at {at}");
         }
         assert_eq!(at, line.len());
+    }
+
+    #[test]
+    fn active_find_match_uses_contrasting_accent_ink() {
+        let palette = Palette::for_theme(
+            crate::theme::ThemeStyle::Lagoon,
+            crate::theme::ThemeKind::Oled,
+        );
+        let decos = [Deco {
+            start_char: 6,
+            end_char: 9,
+            kind: DecoKind::FindCurrent,
+        }];
+        let runs = build_runs(
+            "Vanta 621 workspace",
+            0,
+            &decos,
+            gpui::Font::default(),
+            palette.text,
+            &palette,
+        );
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].color, palette.text.into());
+        assert_eq!(runs[1].color, palette.text_on_accent().into());
+        assert_ne!(
+            runs[1].color,
+            palette.text.into(),
+            "Lagoon OLED active match ink must invert from near-white text onto neon cyan"
+        );
+        assert_eq!(runs[2].color, palette.text.into());
     }
 }

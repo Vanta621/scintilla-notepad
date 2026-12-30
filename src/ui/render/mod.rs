@@ -10,6 +10,7 @@ mod tabs;
 #[cfg(test)]
 pub(crate) use pointer::{
     AUTOSCROLL_DEADZONE_PX, autoscroll_cursor_style, autoscroll_velocity_px_per_sec,
+    drag_autoscroll_velocity,
 };
 #[cfg(test)]
 pub(crate) use tabs::{compute_tab_reorder_target, tab_drop_beyond_strip};
@@ -84,6 +85,8 @@ impl RootView {
         self.settings_popover = None;
         self.middle_autoscroll = None;
         self.middle_autoscroll_animating = false;
+        self.stop_drag_selection();
+        self.pointer_pos = None;
         let _ = window;
         cx.notify();
     }

@@ -59,11 +59,12 @@
   for the full menu). **Auto-Correct** (gated on Spell Check) fixes
   typos, double-caps, standalone `i`, and sentence starts at word
   boundaries with single-step `Ctrl+Z` undo.
-- **Three palettes, four modes:** Choose **System** (default — Windows 11
+- **Four palettes, four modes:** Choose **System** (default — Windows 11
   Notepad-style surfaces with your live Windows accent color),
-  **Scintilla** (warm paper / obsidian), or **Lagoon**
-  (cool oceanic) across **System**, **Light**, **Dark**, and **OLED**
-  (true-black OLED available on Scintilla and Lagoon).
+  **Scintilla** (warm paper / obsidian), **Lagoon**
+  (cool oceanic), or **Rose** (soft blush / rosewood) across **System**,
+  **Light**, **Dark**, and **OLED** (true-black OLED available on
+  Scintilla, Lagoon, and Rose).
 - **Encoding & session fidelity:** Detects and preserves `UTF-8`,
   `UTF-8 with BOM`, `UTF-16 LE`, `UTF-16 BE`, and `Windows-1252` (used
   for text files that are not valid UTF-8; binaries are refused) with

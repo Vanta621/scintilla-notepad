@@ -58,19 +58,21 @@ pub enum ThemeStyle {
     #[serde(alias = "default")]
     Scintilla,
     Lagoon,
+    Rose,
     #[default]
     System,
 }
 
 impl ThemeStyle {
-    pub fn all() -> [Self; 3] {
-        [Self::Scintilla, Self::Lagoon, Self::System]
+    pub fn all() -> [Self; 4] {
+        [Self::Scintilla, Self::Lagoon, Self::Rose, Self::System]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Scintilla => "Scintilla",
             Self::Lagoon => "Lagoon",
+            Self::Rose => "Rose",
             Self::System => "System",
         }
     }
@@ -88,6 +90,9 @@ impl ThemeStyle {
             }
             Self::Lagoon => {
                 "Cool slate and deep-water surfaces with teal accents. Supports Light, Dark, and OLED."
+            }
+            Self::Rose => {
+                "Soft blush and rosewood surfaces with muted crimson-pink accents. Supports Light, Dark, and OLED."
             }
             Self::System => {
                 "Follows Windows 11 Notepad surfaces and your Windows accent color. OLED is unavailable in System mode."
@@ -547,12 +552,46 @@ pub struct Palette {
     pub current_line: Option<Rgba>,
 }
 
+/// WCAG 2.1 sRGB channel linearization for relative luminance.
+fn linearize_srgb(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance (`0.0` for black, `1.0` for white).
+fn relative_luminance(c: Rgba) -> f32 {
+    0.2126 * linearize_srgb(c.r) + 0.7152 * linearize_srgb(c.g) + 0.0722 * linearize_srgb(c.b)
+}
+
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`).
+fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 impl Palette {
     pub fn current_line_fill(self) -> Rgba {
         self.current_line.unwrap_or(Rgba {
             a: 0.06,
             ..self.text
         })
+    }
+
+    /// High-contrast glyph ink for text painted directly over `self.accent`
+    /// (such as the active Find match highlight). Guarantees ≥ 4.58:1 WCAG AA
+    /// contrast across all built-in palettes and any live Windows accent color.
+    pub fn text_on_accent(self) -> Rgba {
+        let accent_lum = relative_luminance(self.accent);
+        let dark = rgb(0x000000);
+        let light = rgb(0xffffff);
+        if contrast_ratio(accent_lum, 0.0) >= contrast_ratio(accent_lum, 1.0) {
+            dark
+        } else {
+            light
+        }
     }
     pub fn for_kind(kind: ThemeKind) -> Self {
         Self::for_theme(ThemeStyle::Scintilla, kind)
@@ -622,6 +661,57 @@ impl Palette {
                 find_match: rgb(0x12485c),
                 danger: rgb(0xe08a7a),
                 ok: rgb(0xaac98a),
+                current_line: None,
+            },
+            (ThemeStyle::Rose, ThemeKind::Light) => Self {
+                bg: rgb(0xfffaf9),
+                panel: rgb(0xfeefee),
+                card: rgb(0xf6e5e4),
+                active_card: rgb(0xfffaf9),
+                menu: rgb(0xfffbfb),
+                menu_hover: rgb(0xf2e2e1),
+                border: rgb(0xe1d4d3),
+                text: rgb(0x24191a),
+                text_dim: rgb(0x6f5d5e),
+                accent: rgb(0xc44550),
+                selection: rgb(0xf3d0d3),
+                find_match: rgb(0xebb6be),
+                danger: rgb(0xb8323c),
+                ok: rgb(0x4a7a52),
+                current_line: None,
+            },
+            (ThemeStyle::Rose, ThemeKind::Dark) => Self {
+                bg: rgb(0x181113),
+                panel: rgb(0x110b0d),
+                card: rgb(0x21171a),
+                active_card: rgb(0x2c1f23),
+                menu: rgb(0x1e1417),
+                menu_hover: rgb(0x2f2025),
+                border: rgb(0x473137),
+                text: rgb(0xfcf4f5),
+                text_dim: rgb(0xb89ca2),
+                accent: rgb(0xf07b87),
+                selection: rgb(0x5c2833),
+                find_match: rgb(0x70343f),
+                danger: rgb(0xf28b82),
+                ok: rgb(0x8ec497),
+                current_line: Some(rgba(0xf07b8712)),
+            },
+            (ThemeStyle::Rose, ThemeKind::Oled) => Self {
+                bg: rgb(0x000000),
+                panel: rgb(0x0a0607),
+                card: rgb(0x140c0e),
+                active_card: rgb(0x1f1316),
+                menu: rgb(0x130c0e),
+                menu_hover: rgb(0x25171b),
+                border: rgb(0x3d282e),
+                text: rgb(0xfcf4f5),
+                text_dim: rgb(0xb5999f),
+                accent: rgb(0xf07b87),
+                selection: rgb(0x572430),
+                find_match: rgb(0x6b303b),
+                danger: rgb(0xf4948c),
+                ok: rgb(0x98cca0),
                 current_line: None,
             },
             (ThemeStyle::Scintilla, ThemeKind::Dark) => Self {
@@ -832,12 +922,15 @@ mod tests {
             [
                 ThemeStyle::Scintilla,
                 ThemeStyle::Lagoon,
+                ThemeStyle::Rose,
                 ThemeStyle::System
             ]
         );
         assert_eq!(ThemeStyle::Scintilla.label(), "Scintilla");
+        assert_eq!(ThemeStyle::Rose.label(), "Rose");
         assert!(ThemeStyle::Scintilla.supports_oled());
         assert!(ThemeStyle::Lagoon.supports_oled());
+        assert!(ThemeStyle::Rose.supports_oled());
         assert!(!ThemeStyle::System.supports_oled());
 
         let light = Palette::for_theme(ThemeStyle::Lagoon, ThemeKind::Light);
@@ -880,6 +973,16 @@ mod tests {
         let scintilla_dark = Palette::for_theme(ThemeStyle::Scintilla, ThemeKind::Dark);
         assert_ne!(dark.bg, scintilla_dark.bg);
         assert_ne!(dark.accent, scintilla_dark.accent);
+
+        // Rose palettes: blush Light, rosewood Dark, and pure-black OLED.
+        let rose_light = Palette::for_theme(ThemeStyle::Rose, ThemeKind::Light);
+        let rose_dark = Palette::for_theme(ThemeStyle::Rose, ThemeKind::Dark);
+        let rose_oled = Palette::for_theme(ThemeStyle::Rose, ThemeKind::Oled);
+        assert_eq!(rose_light.bg, rgb(0xfffaf9));
+        assert_eq!(rose_light.panel, rgb(0xfeefee));
+        assert_eq!(rose_oled.bg, rgb(0x000000));
+        assert_ne!(rose_dark.bg, rose_oled.bg);
+        assert_eq!(rose_dark.accent, rose_oled.accent);
     }
 
     #[test]
@@ -931,6 +1034,46 @@ mod tests {
                     "{style:?}/{kind:?}: menu_hover {:?} is too close to menu {:?} (delta {delta:.4})",
                     p.menu_hover,
                     p.menu
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_accent_meets_wcag_aa_across_all_palettes_and_accents() {
+        for style in ThemeStyle::all() {
+            for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Oled] {
+                let p = Palette::for_theme(style, kind);
+                let ink = p.text_on_accent();
+                let ratio = contrast_ratio(relative_luminance(p.accent), relative_luminance(ink));
+                assert!(
+                    ratio >= 4.5,
+                    "{style:?}/{kind:?}: text_on_accent contrast {ratio:.2} < 4.5 (accent {:?}, ink {:?})",
+                    p.accent,
+                    ink
+                );
+            }
+        }
+        // Extreme and mid-tone arbitrary Windows accents in both Light and Dark.
+        for hex in [
+            0x000000, 0xffffff, 0x00fffb, 0xffe600, 0x808080, 0x002060, 0xd13438, 0xf7630c,
+            0x107c10, 0x60cdff, 0x005fb8,
+        ] {
+            for dark in [false, true] {
+                let p = Palette::system_palette_with_accent(
+                    dark,
+                    WindowsAccent {
+                        light_mode_accent: hex,
+                        dark_mode_accent: hex,
+                        base_accent: hex,
+                        color_prevalence: false,
+                    },
+                );
+                let ink = p.text_on_accent();
+                let ratio = contrast_ratio(relative_luminance(p.accent), relative_luminance(ink));
+                assert!(
+                    ratio >= 4.5,
+                    "accent #{hex:06x} (dark={dark}): text_on_accent contrast {ratio:.2} < 4.5"
                 );
             }
         }

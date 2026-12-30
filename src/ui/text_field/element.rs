@@ -101,13 +101,15 @@ impl Element for FieldElement {
         let line = window
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
-        let focused = field.focus_handle.is_focused(window);
+        let focused = field.focus_handle.is_focused(window) && window.is_window_active();
+        let show_caret = focused
+            && (field.blink_anchor_now(window) != field.blink_anchor || field.caret_visible);
         let (selection, cursor_quad) = if selected_range.is_empty() {
             let caret_top = bounds.top() + px(2.0);
             let caret_h = ((bounds.bottom() - bounds.top()) - px(4.0)).max(px(12.0));
             (
                 None,
-                focused.then(|| {
+                show_caret.then(|| {
                     fill(
                         Bounds::new(
                             point(bounds.left() + line.x_for_index(cursor), caret_top),

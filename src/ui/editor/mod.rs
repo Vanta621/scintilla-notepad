@@ -5,6 +5,8 @@
 mod ime;
 pub(crate) mod shaping;
 
+use std::time::Duration;
+
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
     LayoutId, PaintQuad, Pixels, Point, ShapedLine, Style, Window, fill, point, px, relative,
@@ -19,6 +21,39 @@ pub use shaping::{EditorCache, byte_index_of_char};
 
 /// Single source of truth for the editor's line-height multiplier.
 pub const LINE_HEIGHT_FACTOR: f32 = 1.45;
+
+/// Windows system caret blink half-period (`None` when OS blink is disabled via
+/// `INFINITE` / `u32::MAX`).
+pub(crate) fn system_caret_blink_period() -> Option<Duration> {
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetCaretBlinkTime` takes no arguments and has no preconditions.
+        let ms = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+        if ms == 0 || ms == u32::MAX {
+            None
+        } else {
+            Some(Duration::from_millis(u64::from(ms.clamp(200, 2000))))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Some(Duration::from_millis(530))
+    }
+}
+
+/// Whether the caret is painted `elapsed` after its last activity reset.
+/// Visible for `[0, period)`, hidden for `[period, 2*period)`, repeating;
+/// always visible when `period` is `None`.
+pub(crate) fn caret_blink_visible(elapsed: Duration, period: Option<Duration>) -> bool {
+    let Some(period) = period else {
+        return true;
+    };
+    let p = period.as_millis();
+    if p == 0 {
+        return true;
+    }
+    (elapsed.as_millis() / p).is_multiple_of(2)
+}
 
 const TEXT_TOP_PAD: f32 = 10.0;
 const TEXT_LEFT_PAD: f32 = 16.0;
@@ -347,7 +382,9 @@ impl Element for EditorElement {
         let wrap = view.word_wrap();
         let show_line_numbers = view.line_numbers();
         let highlight_current_line = view.highlight_current_line();
-        let focused = view.focus_handle.is_focused(window);
+        let focused = view.focus_handle.is_focused(window) && window.is_window_active();
+        let caret_anchor = view.caret_anchor_now(window);
+        let show_caret = focused && (caret_anchor != view.caret_blink_anchor || view.caret_visible);
         let Some(tab) = view.active_tab() else {
             return Prepaint {
                 rows: Vec::new(),
@@ -414,10 +451,23 @@ impl Element for EditorElement {
 
         let selection = tab.buffer.selection();
         let marked = tab.buffer.marked_range();
+        let find_current_range = if view.find_open {
+            tab.find_current
+                .and_then(|idx| tab.find_matches.get(idx).copied())
+        } else {
+            None
+        };
 
         let wrap_width = text_bounds.size.width;
         let wrap_key = WrapKey::new(tab_id, rev, wrap, wrap_width, &font, font_size);
-        let paint_key = PaintKey::new(wrap_key.clone(), selection, marked, tab.spell_rev, palette);
+        let paint_key = PaintKey::new(
+            wrap_key.clone(),
+            selection,
+            marked,
+            find_current_range,
+            tab.spell_rev,
+            palette,
+        );
         let mut cache = view.editor_cache.borrow_mut();
         cache.sync_paint(&paint_key);
 
@@ -475,7 +525,13 @@ impl Element for EditorElement {
                 }
             }
         }
-        let decos = collect_decos(tab, selection, marked, painted_range(&lines));
+        let decos = collect_decos(
+            tab,
+            selection,
+            marked,
+            find_current_range,
+            painted_range(&lines),
+        );
         let mut effective_skip = requested_skip;
         let mut effective_y_px = requested_y_px;
         let mut first_line_segments = 0usize;
@@ -620,7 +676,7 @@ impl Element for EditorElement {
             &rows,
             selection,
             tab.buffer.cursor(),
-            focused,
+            show_caret,
             wrap,
             scroll_x,
             text_bounds,
@@ -844,6 +900,7 @@ fn collect_decos(
     tab: &super::root_view::Tab,
     selection: (usize, usize),
     marked: Option<(usize, usize)>,
+    find_current: Option<(usize, usize)>,
     visible: (usize, usize),
 ) -> Vec<Deco> {
     let mut decos = Vec::new();
@@ -875,6 +932,17 @@ fn collect_decos(
             start_char: selection.0,
             end_char: selection.1,
             kind: DecoKind::Selection,
+        });
+    }
+    if let Some((s, e)) = find_current
+        && s < e
+        && s < visible.1
+        && visible.0 < e
+    {
+        decos.push(Deco {
+            start_char: s,
+            end_char: e,
+            kind: DecoKind::FindCurrent,
         });
     }
     decos

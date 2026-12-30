@@ -499,8 +499,65 @@ impl RootView {
         .detach();
     }
 
+    pub(crate) fn caret_anchor_now(
+        &self,
+        window: &Window,
+    ) -> (u64, u64, usize, (usize, usize), bool) {
+        let Some(tab) = self.active_tab() else {
+            return (0, 0, 0, (0, 0), false);
+        };
+        let focused = self.stage == Stage::Editor
+            && self.focus_handle.is_focused(window)
+            && window.is_window_active();
+        (
+            tab.id,
+            tab.rev,
+            tab.buffer.cursor(),
+            tab.buffer.selection(),
+            focused,
+        )
+    }
+
+    fn tick_caret_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let anchor = self.caret_anchor_now(window);
+        if anchor != self.caret_blink_anchor {
+            self.caret_blink_anchor = anchor;
+            self.caret_blink_since = Instant::now();
+            if !self.caret_visible {
+                self.caret_visible = true;
+                cx.notify();
+            }
+        } else if anchor.4 && anchor.3.0 == anchor.3.1 {
+            let next = crate::ui::editor::caret_blink_visible(
+                self.caret_blink_since.elapsed(),
+                self.caret_blink_period,
+            );
+            if next != self.caret_visible {
+                self.caret_visible = next;
+                cx.notify();
+            }
+        } else if !self.caret_visible {
+            self.caret_visible = true;
+        }
+
+        let period = self.caret_blink_period;
+        if self.find_open {
+            self.find_field
+                .update(cx, |f, cx| f.tick_blink(period, window, cx));
+        }
+        if self.replace_open {
+            self.replace_field
+                .update(cx, |f, cx| f.tick_blink(period, window, cx));
+        }
+        if self.goto_open {
+            self.goto_field
+                .update(cx, |f, cx| f.tick_blink(period, window, cx));
+        }
+    }
+
     pub fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tick_polls(window, cx);
+        self.tick_caret_blink(window, cx);
         self.poll_print_task(cx);
 
         let accent_gen = self

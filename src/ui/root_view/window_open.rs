@@ -405,6 +405,8 @@ fn open_app_window_inner(cx: &mut App, shared: &SharedHandle, payload: OpenPaylo
                             view.tab_drop_target = None;
                             view.middle_autoscroll = None;
                             view.middle_autoscroll_animating = false;
+                            view.stop_drag_selection();
+                            view.pointer_pos = None;
                             // The release may go to another window.
                             view.track_hold = None;
                             let wid = window.window_handle().window_id();

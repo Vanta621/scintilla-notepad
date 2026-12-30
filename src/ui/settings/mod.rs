@@ -1213,6 +1213,7 @@ impl RootView {
             |v, id, _w, cx| {
                 let style = match id {
                     "lagoon" => ThemeStyle::Lagoon,
+                    "rose" => ThemeStyle::Rose,
                     "system" => ThemeStyle::System,
                     _ => ThemeStyle::Scintilla,
                 };
@@ -1618,6 +1619,7 @@ fn style_id(style: ThemeStyle) -> &'static str {
     match style {
         ThemeStyle::Scintilla => "scintilla",
         ThemeStyle::Lagoon => "lagoon",
+        ThemeStyle::Rose => "rose",
         ThemeStyle::System => "system",
     }
 }

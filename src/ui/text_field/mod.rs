@@ -6,6 +6,7 @@ mod element;
 mod ime;
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, MouseButton,
@@ -71,6 +72,10 @@ pub struct TextField {
     redo_stack: Vec<FieldEdit>,
     group_broken: bool,
     numeric_only: bool,
+    edit_rev: u64,
+    pub(super) caret_visible: bool,
+    blink_since: Instant,
+    pub(super) blink_anchor: (u64, Range<usize>, bool),
 }
 
 impl TextField {
@@ -90,6 +95,45 @@ impl TextField {
             redo_stack: Vec::new(),
             group_broken: false,
             numeric_only: false,
+            edit_rev: 0,
+            caret_visible: true,
+            blink_since: Instant::now(),
+            blink_anchor: (0, 0..0, false),
+        }
+    }
+
+    pub(super) fn blink_anchor_now(&self, window: &Window) -> (u64, Range<usize>, bool) {
+        (
+            self.edit_rev,
+            self.selected_range.clone(),
+            self.focus_handle.is_focused(window) && window.is_window_active(),
+        )
+    }
+
+    pub fn tick_blink(
+        &mut self,
+        period: Option<Duration>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.blink_anchor_now(window);
+        if anchor != self.blink_anchor {
+            self.blink_anchor = anchor;
+            self.blink_since = Instant::now();
+            if !self.caret_visible {
+                self.caret_visible = true;
+                cx.notify();
+            }
+            return;
+        }
+        if anchor.2 && self.selected_range.is_empty() {
+            let next = crate::ui::editor::caret_blink_visible(self.blink_since.elapsed(), period);
+            if next != self.caret_visible {
+                self.caret_visible = next;
+                cx.notify();
+            }
+        } else if !self.caret_visible {
+            self.caret_visible = true;
         }
     }
 
@@ -103,6 +147,7 @@ impl TextField {
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.content = text.to_owned().into();
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -211,6 +256,7 @@ impl TextField {
             &self.content[edit.start + edit.inserted.len()..]
         )
         .into();
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         self.selected_range = edit.sel_before.clone();
         self.selection_reversed = edit.reversed_before;
         self.marked_range = None;
@@ -231,6 +277,7 @@ impl TextField {
             &self.content[edit.start + edit.removed.len()..]
         )
         .into();
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         let pos = edit.start + edit.inserted.len();
         self.selected_range = pos..pos;
         self.selection_reversed = false;
@@ -324,6 +371,7 @@ impl TextField {
             &self.content[range.end..]
         )
         .into();
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         let pos = range.start + single.len();
         if mark {
             self.marked_range = if single.is_empty() {

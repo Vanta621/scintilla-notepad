@@ -282,50 +282,336 @@ fn delete_at_eof_clamps_scroll_without_blank_page(cx: &mut gpui::TestAppContext)
     );
 }
 
+#[test]
+fn drag_autoscroll_velocity_scales_smoothly_and_handles_diagonal_and_wrap() {
+    use crate::ui::render::drag_autoscroll_velocity;
+
+    // Realistic window chrome: 80 px top bar/tabs above editor, 32 px status bar below.
+    let viewport = size(px(800.0), px(600.0));
+    let bounds = Bounds::new(point(px(20.0), px(80.0)), size(px(760.0), px(488.0)));
+    // Inside bounds: zero velocity.
+    assert_eq!(
+        drag_autoscroll_velocity(
+            point(px(100.0), px(200.0)),
+            bounds,
+            viewport,
+            20.0,
+            false,
+            0.0
+        ),
+        (0.0, 0.0)
+    );
+    // Past bottom & right simultaneously with wrap off: both axes non-zero.
+    let (vx, vy) = drag_autoscroll_velocity(
+        point(px(810.0), px(590.0)),
+        bounds,
+        viewport,
+        20.0,
+        false,
+        0.0,
+    );
+    assert!(vx > 0.0 && vy > 0.0, "diagonal drag must scroll both axes");
+    // Wrap on suppresses horizontal scroll while keeping vertical scroll.
+    let (vx_wrap, vy_wrap) = drag_autoscroll_velocity(
+        point(px(810.0), px(590.0)),
+        bounds,
+        viewport,
+        20.0,
+        true,
+        0.0,
+    );
+    assert_eq!(vx_wrap, 0.0);
+    assert_eq!(vy_wrap, vy);
+    // Slamming to the bottom window edge (y = 600, 32 px runway) must match
+    // slamming to the top window edge (y = 0, 80 px runway).
+    let (_, vy_top_edge) =
+        drag_autoscroll_velocity(point(px(100.0), px(0.0)), bounds, viewport, 20.0, true, 0.0);
+    let (_, vy_bottom_edge) = drag_autoscroll_velocity(
+        point(px(100.0), px(600.0)),
+        bounds,
+        viewport,
+        20.0,
+        true,
+        0.0,
+    );
+    assert!(
+        (vy_bottom_edge - vy_top_edge.abs()).abs() < 1.0,
+        "bottom window edge ({vy_bottom_edge}) must match top window edge ({vy_top_edge})"
+    );
+    // Holding past the edge ramps speed smoothly over time and respects the cap.
+    let (_, initial) = drag_autoscroll_velocity(
+        point(px(100.0), px(595.0)),
+        bounds,
+        viewport,
+        20.0,
+        true,
+        0.0,
+    );
+    let (_, held) = drag_autoscroll_velocity(
+        point(px(100.0), px(595.0)),
+        bounds,
+        viewport,
+        20.0,
+        true,
+        1.5,
+    );
+    let (_, capped) = drag_autoscroll_velocity(
+        point(px(100.0), px(5000.0)),
+        bounds,
+        viewport,
+        20.0,
+        true,
+        5.0,
+    );
+    assert!(held > initial * 2.0, "hold ramp: {initial} -> {held}");
+    assert_eq!(capped, 14_000.0);
+    // Above top edge and left of left edge produce negative velocities.
+    let (vx_neg, vy_neg) =
+        drag_autoscroll_velocity(point(px(5.0), px(10.0)), bounds, viewport, 20.0, false, 0.0);
+    assert!(vx_neg < 0.0 && vy_neg < 0.0);
+}
+
 #[gpui::test]
-fn drag_select_past_edge_autoscrolls(cx: &mut gpui::TestAppContext) {
-    let text: String = (0..200).map(|i| format!("line{i}\n")).collect();
+fn drag_select_past_edge_autoscrolls_and_extends_selection(cx: &mut gpui::TestAppContext) {
+    let text: String = (0..200)
+        .map(|i| format!("line{i:03} sample text\n"))
+        .collect();
     let (root, cx) = setup_root_view_with_text(cx, text);
     cx.update(|window, cx| {
         let fh = root.read(cx).focus_handle.clone();
         window.focus(&fh, cx);
     });
+    let (origin_x, top_y, bottom_y) = cx.read_entity(&root, |view, _cx| {
+        view.layout
+            .as_ref()
+            .map(|l| {
+                (
+                    f32::from(l.bounds.origin.x),
+                    f32::from(l.bounds.top()),
+                    f32::from(l.bounds.bottom()),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0))
+    });
+    let before = cx.read_entity(&root, |view, _cx| view.tabs[view.active].scroll_line);
+    let start = point(px(origin_x + 20.0), px(bottom_y - 10.0));
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    // 25px below the editor bounds (still inside window).
+    let below = point(px(origin_x + 20.0), px(bottom_y + 25.0));
+    cx.simulate_mouse_move(
+        below,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let (selecting, has_pointer, sel_at_exit) = cx.read_entity(&root, |view, _cx| {
+        (
+            view.is_selecting,
+            view.pointer_pos.is_some(),
+            view.tabs[view.active].buffer.selection(),
+        )
+    });
+    assert!(selecting, "mouse down must start drag selection");
+    assert!(has_pointer, "mouse move must record pointer position");
+
+    // Step frames + redraw without moving the mouse: both scroll and the
+    // selection end must advance together into newly scrolled lines.
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let ran = window.simulate_next_frame(cx);
+            assert!(
+                ran > 0,
+                "holding a drag past the edge must keep scheduling autoscroll frames"
+            );
+            window.draw(cx).clear(cx);
+        });
+    }
+    let (after, sel_after_down) = cx.read_entity(&root, |view, _cx| {
+        let tab = &view.tabs[view.active];
+        (tab.scroll_line, tab.buffer.selection())
+    });
+    assert!(
+        after > before,
+        "holding a drag below the viewport must auto-scroll ({before} -> {after})"
+    );
+    assert!(
+        sel_after_down.1 > sel_at_exit.1,
+        "drag auto-scroll must extend the selection into newly scrolled lines ({sel_at_exit:?} -> {sel_after_down:?})"
+    );
+
+    // Releasing while still outside the bounds must keep the extended selection
+    // and stop the autoscroll loop cleanly.
+    cx.simulate_mouse_up(below, gpui::MouseButton::Left, gpui::Modifiers::default());
+    let (still_selecting, still_animating, sel_after_up) = cx.read_entity(&root, |view, _cx| {
+        (
+            view.is_selecting,
+            view.drag_autoscroll_animating,
+            view.tabs[view.active].buffer.selection(),
+        )
+    });
+    assert!(!still_selecting);
+    assert!(!still_animating);
+    assert!(
+        sel_after_up.1 >= sel_after_down.1,
+        "mouse up outside bounds must not lose scrolled selection"
+    );
+
+    // Now drag upward past the top edge from the scrolled position: must scroll
+    // back up and extend the selection backward toward BOF.
+    let up_start = point(px(origin_x + 20.0), px(top_y + 30.0));
+    cx.simulate_mouse_down(
+        up_start,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let above = point(px(origin_x + 20.0), px(top_y - 25.0));
+    cx.simulate_mouse_move(
+        above,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    let (scroll_before_up, sel_before_up) = cx.read_entity(&root, |view, _cx| {
+        let tab = &view.tabs[view.active];
+        (tab.scroll_line, tab.buffer.selection())
+    });
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    }
+    let (scroll_after_up, sel_after_up) = cx.read_entity(&root, |view, _cx| {
+        let tab = &view.tabs[view.active];
+        (tab.scroll_line, tab.buffer.selection())
+    });
+    assert!(
+        scroll_after_up < scroll_before_up,
+        "holding a drag above the viewport must auto-scroll up ({scroll_before_up} -> {scroll_after_up})"
+    );
+    assert!(
+        sel_after_up.0 < sel_before_up.0,
+        "upward drag auto-scroll must extend selection backward ({sel_before_up:?} -> {sel_after_up:?})"
+    );
+    cx.simulate_mouse_up(above, gpui::MouseButton::Left, gpui::Modifiers::default());
+}
+
+#[gpui::test]
+fn drag_select_autoscroll_reaches_eof_and_parks_without_spinning(cx: &mut gpui::TestAppContext) {
+    let text: String = (0..60).map(|i| format!("row {i:02} end-check\n")).collect();
+    let doc_len = text.chars().count();
+    let (root, cx) = setup_root_view_with_text(cx, text);
     let (origin_x, bottom_y) = cx.read_entity(&root, |view, _cx| {
         view.layout
             .as_ref()
             .map(|l| (f32::from(l.bounds.origin.x), f32::from(l.bounds.bottom())))
             .unwrap_or((0.0, 0.0))
     });
-    let before = cx.read_entity(&root, |view, _cx| view.tabs[view.active].scroll_line);
-    let start = point(px(origin_x + 20.0), px(bottom_y - 10.0));
+    let start = point(px(origin_x + 12.0), px(bottom_y - 20.0));
     cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
-    // 20px below the editor bounds but still inside the window
-    // (the test platform drops move events outside the window).
+    let far_below = point(px(origin_x + 12.0), px(bottom_y + 200.0));
     cx.simulate_mouse_move(
-        point(px(origin_x + 20.0), px(bottom_y + 20.0)),
+        far_below,
         Some(gpui::MouseButton::Left),
         gpui::Modifiers::default(),
     );
-    let (selecting, has_pointer) = cx.read_entity(&root, |view, _cx| {
-        (view.is_selecting, view.pointer_pos.is_some())
+    for _ in 0..80 {
+        let animating = cx.read_entity(&root, |v, _| v.drag_autoscroll_animating);
+        if !animating {
+            break;
+        }
+        cx.update(|window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    }
+    let (sel, animating) = cx.read_entity(&root, |v, _| {
+        (
+            v.tabs[v.active].buffer.selection(),
+            v.drag_autoscroll_animating,
+        )
     });
-    assert!(selecting, "mouse down must start drag selection");
-    assert!(has_pointer, "mouse move must record pointer position");
-    cx.update(|window, cx| {
-        root.update(cx, |view, cx| view.tick(window, cx));
-    });
-    cx.update(|window, cx| {
-        root.update(cx, |view, cx| view.tick(window, cx));
-    });
-    let after = cx.read_entity(&root, |view, _cx| view.tabs[view.active].scroll_line);
+    assert_eq!(
+        sel.1, doc_len,
+        "dragging past the bottom edge to EOF must select through the final char"
+    );
     assert!(
-        after > before,
-        "holding a drag below the viewport must auto-scroll ({before} -> {after})"
+        !animating,
+        "once clamped at EOF with selection at doc end, autoscroll must stop scheduling idle frames"
     );
     cx.simulate_mouse_up(
-        point(px(origin_x + 20.0), px(bottom_y + 20.0)),
+        far_below,
         gpui::MouseButton::Left,
         gpui::Modifiers::default(),
+    );
+}
+
+#[test]
+fn caret_blink_phase_alternates_and_respects_steady_mode() {
+    use crate::ui::editor::caret_blink_visible;
+    use std::time::Duration;
+
+    let p = Some(Duration::from_millis(530));
+    assert!(caret_blink_visible(Duration::from_millis(0), p));
+    assert!(caret_blink_visible(Duration::from_millis(529), p));
+    assert!(!caret_blink_visible(Duration::from_millis(530), p));
+    assert!(!caret_blink_visible(Duration::from_millis(1059), p));
+    assert!(caret_blink_visible(Duration::from_millis(1060), p));
+    // OS blink disabled (`None`): always visible.
+    assert!(caret_blink_visible(Duration::from_millis(530), None));
+    assert!(caret_blink_visible(Duration::from_millis(9999), None));
+}
+
+#[gpui::test]
+fn focused_editor_caret_blinks_and_resets_solid_on_move(cx: &mut gpui::TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    let (root, cx) = setup_root_view_with_text(cx, "hello world".to_owned());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let fh = root.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        root.update(cx, |v, cx| {
+            v.caret_blink_period = Some(Duration::from_millis(500));
+            v.tick(window, cx);
+        });
+    });
+    assert!(cx.read_entity(&root, |v, _| v.caret_visible));
+
+    // Simulate one half-period elapsing: caret hides on the next tick.
+    cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.caret_blink_since = Instant::now() - Duration::from_millis(600);
+            v.tick(window, cx);
+        });
+    });
+    assert!(
+        !cx.read_entity(&root, |v, _| v.caret_visible),
+        "caret must blink off after one half-period"
+    );
+
+    // Moving the caret resets visibility immediately to solid on the next tick.
+    cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.tabs[0].buffer.collapse(5);
+            v.tick(window, cx);
+        });
+    });
+    assert!(
+        cx.read_entity(&root, |v, _| v.caret_visible),
+        "caret movement must reset blink phase back to visible"
+    );
+
+    // Deactivating the window stops background blinking.
+    cx.deactivate_window();
+    cx.update(|window, cx| {
+        root.update(cx, |v, cx| {
+            v.caret_blink_since = Instant::now() - Duration::from_millis(600);
+            v.tick(window, cx);
+        });
+    });
+    assert!(
+        cx.read_entity(&root, |v, _| v.caret_visible),
+        "inactive background window must not toggle caret blink state"
     );
 }
 
